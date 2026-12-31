@@ -2,7 +2,7 @@
 
 [package]
 name = "zecstats_core"
-version = "0.1.1"
+version = "0.1.2"
 edition = "2024"
 license = "MIT"
 description = "Open-source Zcash on-chain metrics engine, SQLite indexer, verifier for zecstats.com, and HTTP/JSON-RPC server backed by a Zcash full node."

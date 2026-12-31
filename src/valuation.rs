@@ -98,6 +98,10 @@ pub struct CostBasisInput {
     pub orchard_outflow_zat: i64,
     pub ironwood_inflow_shielded_zat: i64,
     pub ironwood_inflow_transparent_zat: i64,
+    #[serde(default)]
+    pub ironwood_outflow_zat: i64,
+    #[serde(default)]
+    pub ironwood_outflow_shielded_zat: i64,
 }
 
 impl From<&DailyStats> for CostBasisInput {
@@ -116,8 +120,37 @@ impl From<&DailyStats> for CostBasisInput {
             ironwood_inflow_transparent_zat: (d.ironwood_inflow_zat
                 - d.ironwood_inflow_shielded_zat)
                 .max(0),
+            ironwood_outflow_zat: d.ironwood_outflow_zat,
+            ironwood_outflow_shielded_zat: 0,
         }
     }
+}
+
+/// Build [`CostBasisInput`] rows from [`DailyStats`], enriching each day with
+/// the per-date Ironwood outflow split `(shielded_dest_zat, transparent_dest_zat)`
+/// from `pool_transfers` so intra-shielded Ironwood exits do not create spurious
+/// transparent churn and databases whose `daily_stats.ironwood_outflow_zat` was
+/// left 0 still deplete Ironwood.
+pub fn cost_basis_inputs_with_ironwood_outflows(
+    daily: &[DailyStats],
+    iw_outflow_split: &HashMap<String, (i64, i64)>,
+) -> Vec<CostBasisInput> {
+    daily
+        .iter()
+        .map(|d| {
+            let mut input = CostBasisInput::from(d);
+            if let Some(&(sh_out, tr_out)) = iw_outflow_split.get(&d.date) {
+                let sh_out = sh_out.max(0);
+                let tr_out = tr_out.max(0);
+                let total_out = sum_zat_i64(&[sh_out, tr_out]);
+                if input.ironwood_outflow_zat <= 0 {
+                    input.ironwood_outflow_zat = total_out;
+                }
+                input.ironwood_outflow_shielded_zat = sh_out.min(input.ironwood_outflow_zat.max(0));
+            }
+            input
+        })
+        .collect()
 }
 
 /// End-of-day cost basis across all five user-directed pools plus chain-wide
@@ -172,8 +205,9 @@ fn sum_zat_i64(terms: &[i64]) -> i64 {
 /// 2. `orchard` inflow then outflow
 /// 3. `sprout` inflow then outflow
 /// 4. `ironwood` inflow (`ironwood_inflow_shielded_zat + ironwood_inflow_transparent_zat`)
-/// 5. `transparent` inflow (`sap_out + orch_out + spr_out + coinbase - iw_sh`)
-///    then outflow (`sap_in + orch_in + spr_in + iw_tr`)
+///    then outflow (`ironwood_outflow_zat`)
+/// 5. `transparent` inflow (`sap_out + orch_out + spr_out + iw_out_tr + coinbase - iw_sh`)
+///    then outflow (`sap_in + orch_in + spr_in + iw_tr - iw_out_sh`)
 ///
 /// Days without a positive price at or before `date` are skipped.
 pub fn cost_basis_series(
@@ -205,10 +239,16 @@ pub fn cost_basis_series(
             .ironwood
             .inflow(zat_to_zec(sum_zat_i64(&[iw_sh, iw_tr])), price);
 
+        let iw_out = row.ironwood_outflow_zat.max(0);
+        let iw_out_sh = row.ironwood_outflow_shielded_zat.clamp(0, iw_out);
+        let iw_out_tr = (iw_out - iw_out_sh).max(0);
+        state.ironwood.outflow(zat_to_zec(iw_out));
+
         let tr_in = sum_zat_i64(&[
             row.sapling_outflow_zat,
             row.orchard_outflow_zat,
             row.sprout_outflow_zat,
+            iw_out_tr,
             row.coinbase_zat,
             -iw_sh,
         ]);
@@ -217,6 +257,7 @@ pub fn cost_basis_series(
             row.orchard_inflow_zat,
             row.sprout_inflow_zat,
             iw_tr,
+            -iw_out_sh,
         ]);
         state.transparent.inflow(zat_to_zec(tr_in), price);
         state.transparent.outflow(zat_to_zec(tr_out));
@@ -865,7 +906,7 @@ pub fn build_pool_pnl(
         return None;
     }
 
-    let rows: Vec<[f64; 7]> = daily
+    let rows: Vec<[f64; 9]> = daily
         .iter()
         .map(|d| {
             let price = price_at_or_before(prices, &d.date)
@@ -878,6 +919,8 @@ pub fn build_pool_pnl(
                 zat_to_zec(d.orchard_outflow_zat),
                 zat_to_zec(d.sprout_inflow_zat),
                 zat_to_zec(d.sprout_outflow_zat),
+                zat_to_zec(d.ironwood_inflow_zat),
+                zat_to_zec(d.ironwood_outflow_zat),
                 price,
             ]
         })
@@ -887,7 +930,7 @@ pub fn build_pool_pnl(
         let mut hist: BTreeMap<i64, f64> = BTreeMap::new();
         let (mut total, mut cost_sum, mut profit) = (0.0f64, 0.0f64, 0.0f64);
         for r in &rows {
-            let (inf, outf, price) = (r[in_i], r[out_i], r[6]);
+            let (inf, outf, price) = (r[in_i], r[out_i], r[8]);
             if inf > 0.0 && price > 0.0 {
                 *hist.entry(pnl_bucket(price)).or_insert(0.0) += inf;
                 total += inf;
@@ -912,6 +955,7 @@ pub fn build_pool_pnl(
     let sapling = build_shielded(0, 1, "Sapling");
     let orchard = build_shielded(2, 3, "Orchard");
     let sprout = build_shielded(4, 5, "Sprout");
+    let ironwood = build_shielded(6, 7, "Ironwood");
 
     let transparent = {
         let mut hist: BTreeMap<i64, f64> = BTreeMap::new();
@@ -930,28 +974,6 @@ pub fn build_pool_pnl(
             }
         }
         pool_pnl_entry("Transparent", true, &hist, total, cost_sum, profit, price_now)
-    };
-
-    let ironwood = {
-        let mut hist: BTreeMap<i64, f64> = BTreeMap::new();
-        let (mut total, mut cost_sum, mut profit) = (0.0f64, 0.0f64, 0.0f64);
-        for d in daily {
-            if d.ironwood_inflow_zat <= 0 {
-                continue;
-            }
-            if let Some(p) =
-                price_at_or_before(prices, &d.date).filter(|p| p.is_finite() && *p > 0.0)
-            {
-                let zec = zat_to_zec(d.ironwood_inflow_zat);
-                *hist.entry(pnl_bucket(p)).or_insert(0.0) += zec;
-                total += zec;
-                cost_sum += zec * p;
-                if p < price_now {
-                    profit += zec;
-                }
-            }
-        }
-        pool_pnl_entry("Ironwood", false, &hist, total, cost_sum, profit, price_now)
     };
 
     Some(PoolPnlReport {
@@ -2281,11 +2303,101 @@ mod tests {
             date: "2026-08-01".to_string(),
             ironwood_inflow_zat: zec(10),
             ironwood_inflow_shielded_zat: zec(12),
+            ironwood_outflow_zat: zec(3),
             ..Default::default()
         };
         let input = CostBasisInput::from(&ds);
         assert_eq!(input.ironwood_inflow_shielded_zat, zec(12));
         assert_eq!(input.ironwood_inflow_transparent_zat, 0);
+        assert_eq!(input.ironwood_outflow_zat, zec(3));
+        assert_eq!(input.ironwood_outflow_shielded_zat, 0);
+    }
+
+    #[test]
+    fn cost_basis_and_pool_pnl_subtract_ironwood_outflows_and_preserve_conservation() {
+        let mut prices = BTreeMap::new();
+        prices.insert("2026-07-28".to_string(), 100.0);
+        prices.insert("2026-08-01".to_string(), 200.0);
+        prices.insert("2026-08-02".to_string(), 250.0);
+
+        // Day 1: 6,310,000 ZEC enters Ironwood (4,000,000 from Orchard, 2,310,000 from Transparent).
+        // Day 2: 1,880,000 ZEC leaves Ironwood to Transparent at $200.
+        // Day 3: 2,000 ZEC leaves Ironwood to Sapling (intra-shielded) at $250 — transparent must NOT churn.
+        let daily = vec![
+            DailyStats {
+                date: "2026-07-28".to_string(),
+                coinbase_zat: zec(6_310_000),
+                orchard_inflow_zat: zec(4_000_000),
+                orchard_outflow_zat: zec(4_000_000),
+                ironwood_inflow_zat: zec(6_310_000),
+                ironwood_inflow_shielded_zat: zec(4_000_000),
+                end_pools: crate::model::PoolBalances {
+                    total_supply_zat: zec(6_310_000),
+                    ironwood_zat: zec(6_310_000),
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+            DailyStats {
+                date: "2026-08-01".to_string(),
+                ironwood_outflow_zat: zec(1_880_000),
+                end_pools: crate::model::PoolBalances {
+                    total_supply_zat: zec(6_310_000),
+                    transparent_zat: zec(1_880_000),
+                    ironwood_zat: zec(4_430_000),
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+            DailyStats {
+                date: "2026-08-02".to_string(),
+                sapling_inflow_zat: zec(2_000),
+                ironwood_outflow_zat: zec(2_000),
+                end_pools: crate::model::PoolBalances {
+                    total_supply_zat: zec(6_310_000),
+                    transparent_zat: zec(1_880_000),
+                    sapling_zat: zec(2_000),
+                    ironwood_zat: zec(4_428_000),
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+        ];
+
+        let mut iw_out_split = HashMap::new();
+        iw_out_split.insert("2026-08-01".to_string(), (0, zec(1_880_000)));
+        iw_out_split.insert("2026-08-02".to_string(), (zec(2_000), 0));
+
+        let inputs = cost_basis_inputs_with_ironwood_outflows(&daily, &iw_out_split);
+        let series = cost_basis_series(&inputs, &prices);
+        assert_eq!(series.len(), 3);
+
+        // After Day 2: Ironwood holds 4,430,000 ZEC @ $100 (NOT 6,310,000),
+        // Transparent holds 1,880,000 ZEC @ $200.
+        assert!((series[1].ironwood.balance - 4_430_000.0).abs() < 1e-6);
+        assert!((series[1].ironwood.avg_price() - 100.0).abs() < 1e-9);
+        assert!((series[1].transparent.balance - 1_880_000.0).abs() < 1e-6);
+        assert!((series[1].transparent.avg_price() - 200.0).abs() < 1e-9);
+
+        // After Day 3: Ironwood holds 4,428,000 @ $100, Sapling holds 2,000 @ $250,
+        // Transparent stays untouched at 1,880,000 @ $200.
+        assert!((series[2].ironwood.balance - 4_428_000.0).abs() < 1e-6);
+        assert!((series[2].sapling.balance - 2_000.0).abs() < 1e-6);
+        assert!((series[2].transparent.balance - 1_880_000.0).abs() < 1e-6);
+        assert!((series[2].transparent.avg_price() - 200.0).abs() < 1e-9);
+        let total_bal = series[2].ironwood.balance
+            + series[2].sapling.balance
+            + series[2].transparent.balance
+            + series[2].orchard.balance
+            + series[2].sprout.balance;
+        assert!((total_bal - 6_310_000.0).abs() < 1e-6);
+
+        // Pool P&L also depletes Ironwood proportionally to 4,428,000 ZEC @ $100.
+        let ppnl = build_pool_pnl(&daily, &[], &prices, 250.0, "test").unwrap();
+        let iw = ppnl.pools.iter().find(|p| p.pool == "Ironwood").unwrap();
+        assert!((iw.zec - 4_428_000.0).abs() < 1e-6);
+        assert!((iw.realized_price - 100.0).abs() < 1e-9);
+        assert!((iw.pct_in_profit - 100.0).abs() < 1e-9);
     }
 
     // --- 2. Valuation Models ---

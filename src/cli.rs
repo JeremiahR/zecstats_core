@@ -45,7 +45,7 @@ use crate::store::{
     StoreStatus, TxValueDailyRow, UtxoDepthRow, UtxoSurvivalRow,
 };
 use crate::valuation::{
-    self, AdoptionReport, AdoptionVerdict, CostBasisInput, DcaFrequency, FoundersValuationSummary,
+    self, AdoptionReport, AdoptionVerdict, DcaFrequency, FoundersValuationSummary,
     PoolCostBasisReport, PoolPnlReport, RealizedReport, TransparentPnlReport, TxValueHistInput,
     TxValueUsdDistribution, ValuationResponse, ZecDcaReport,
 };
@@ -1769,7 +1769,7 @@ fn run_metrics(store: &Store, kind: MetricsKind, json_mode: bool) -> Result<()> 
             validate_cli_date_range("--from", from.as_deref(), "--to", to.as_deref())?;
             let (prices, price_source) = require_cached_prices(store)?;
             let daily = store.get_daily_stats(None, None)?;
-            let inputs: Vec<CostBasisInput> = daily.iter().map(CostBasisInput::from).collect();
+            let inputs = store.load_cost_basis_inputs(&daily)?;
             let series = valuation::cost_basis_series(&inputs, &prices);
             let mut report = valuation::build_pool_cost_basis(&series, &price_source);
             if from.is_some() || to.is_some() {
@@ -1786,7 +1786,7 @@ fn run_metrics(store: &Store, kind: MetricsKind, json_mode: bool) -> Result<()> 
             validate_cli_date_range("--from", from.as_deref(), "--to", to.as_deref())?;
             let (prices, price_source) = require_cached_prices(store)?;
             let daily = store.get_daily_stats(None, None)?;
-            let inputs: Vec<CostBasisInput> = daily.iter().map(CostBasisInput::from).collect();
+            let inputs = store.load_cost_basis_inputs(&daily)?;
             let series = valuation::cost_basis_series(&inputs, &prices);
             let mut report = valuation::build_realized_report(&series, &price_source);
             if from.is_some() || to.is_some() {
@@ -1803,7 +1803,7 @@ fn run_metrics(store: &Store, kind: MetricsKind, json_mode: bool) -> Result<()> 
             validate_cli_date_range("--from", from.as_deref(), "--to", to.as_deref())?;
             let (prices, price_source) = require_cached_prices(store)?;
             let daily = store.get_daily_stats(None, None)?;
-            let inputs: Vec<CostBasisInput> = daily.iter().map(CostBasisInput::from).collect();
+            let inputs = store.load_cost_basis_inputs(&daily)?;
             let series = valuation::cost_basis_series(&inputs, &prices);
             let mut report = valuation::build_valuation_report(&series, &price_source);
             if from.is_some() || to.is_some() {

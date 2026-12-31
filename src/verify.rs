@@ -40,8 +40,8 @@ use crate::store::{
     STATE_UNKNOWN_POOL_ID, Store, UtxoSurvivalRow,
 };
 use crate::valuation::{
-    CostBasisInput, build_pool_pnl, build_realized_report, build_transparent_pnl,
-    build_valuation_report, cost_basis_series,
+    build_pool_pnl, build_realized_report, build_transparent_pnl, build_valuation_report,
+    cost_basis_series,
 };
 
 const USER_AGENT: &str = concat!("zecstats_core/", env!("CARGO_PKG_VERSION"));
@@ -6453,12 +6453,12 @@ async fn verify_realized(
         }
     }
 
-    let ((prices, price_source), daily, min_max) = match db(store, |s| {
-        Ok((
-            s.get_daily_price_map()?,
-            s.get_daily_stats(None, None)?,
-            s.min_max_block_height()?,
-        ))
+    let ((prices, price_source), daily, inputs, min_max) = match db(store, |s| {
+        let prices = s.get_daily_price_map()?;
+        let daily = s.get_daily_stats(None, None)?;
+        let inputs = s.load_cost_basis_inputs(&daily)?;
+        let min_max = s.min_max_block_height()?;
+        Ok((prices, daily, inputs, min_max))
     })
     .await
     {
@@ -6511,7 +6511,6 @@ async fn verify_realized(
         );
     }
 
-    let inputs: Vec<CostBasisInput> = daily.iter().map(CostBasisInput::from).collect();
     let series = cost_basis_series(&inputs, &prices);
     let local_report = build_realized_report(&series, &price_source);
 
@@ -6668,12 +6667,12 @@ async fn verify_valuation(
         }
     }
 
-    let ((prices, price_source), daily, min_max) = match db(store, |s| {
-        Ok((
-            s.get_daily_price_map()?,
-            s.get_daily_stats(None, None)?,
-            s.min_max_block_height()?,
-        ))
+    let ((prices, price_source), daily, inputs, min_max) = match db(store, |s| {
+        let prices = s.get_daily_price_map()?;
+        let daily = s.get_daily_stats(None, None)?;
+        let inputs = s.load_cost_basis_inputs(&daily)?;
+        let min_max = s.min_max_block_height()?;
+        Ok((prices, daily, inputs, min_max))
     })
     .await
     {
@@ -6726,7 +6725,6 @@ async fn verify_valuation(
         );
     }
 
-    let inputs: Vec<CostBasisInput> = daily.iter().map(CostBasisInput::from).collect();
     let series = cost_basis_series(&inputs, &prices);
     let local_report = build_valuation_report(&series, &price_source);
 
@@ -9079,7 +9077,7 @@ mod tests {
                 prices.insert(d.date.clone(), 50.0);
             }
         }
-        let inputs: Vec<CostBasisInput> = daily.iter().map(CostBasisInput::from).collect();
+        let inputs = st.core.store.load_cost_basis_inputs(&daily).unwrap();
         let series = cost_basis_series(&inputs, &prices);
         let mut rep = build_realized_report(&series, &st.price_source);
         if let Some(first) = rep.days.first_mut() {
@@ -9102,7 +9100,7 @@ mod tests {
                 prices.insert(d.date.clone(), 50.0);
             }
         }
-        let inputs: Vec<CostBasisInput> = daily.iter().map(CostBasisInput::from).collect();
+        let inputs = st.core.store.load_cost_basis_inputs(&daily).unwrap();
         let series = cost_basis_series(&inputs, &prices);
         let mut rep = build_valuation_report(&series, &st.price_source);
         if st.ext.valuation_decreasing_thermocap && rep.days.len() >= 2 {

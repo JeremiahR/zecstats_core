@@ -1502,6 +1502,44 @@ impl Store {
         Ok(row)
     }
 
+    /// Per-date Ironwood outflow split by destination pool:
+    /// `(shielded_dest_zat, transparent_dest_zat)`, reconstructed from
+    /// `pool_transfers WHERE from_pool = 'ironwood'`.
+    pub fn get_ironwood_outflow_split(&self) -> Result<HashMap<String, (i64, i64)>> {
+        let conn = self.readers.lock_recover();
+        let mut stmt = conn.prepare(
+            "SELECT date(bs.time, 'unixepoch') AS d,
+                    COALESCE(SUM(CASE WHEN pt.to_pool = 'transparent' THEN 0 ELSE pt.amount_zat END), 0),
+                    COALESCE(SUM(CASE WHEN pt.to_pool = 'transparent' THEN pt.amount_zat ELSE 0 END), 0)
+             FROM pool_transfers pt
+             JOIN block_stats bs ON bs.height = pt.height
+             WHERE pt.from_pool = 'ironwood'
+             GROUP BY d",
+        )?;
+        let mut out = HashMap::new();
+        let mut rows = stmt.query([])?;
+        while let Some(r) = rows.next()? {
+            let date: String = r.get(0)?;
+            let sh: i64 = r.get(1)?;
+            let tr: i64 = r.get(2)?;
+            out.insert(date, (sh, tr));
+        }
+        Ok(out)
+    }
+
+    /// Build [`crate::valuation::CostBasisInput`] rows from `daily`, enriched
+    /// with per-date Ironwood outflow destination splits from `pool_transfers`.
+    pub fn load_cost_basis_inputs(
+        &self,
+        daily: &[DailyStats],
+    ) -> Result<Vec<crate::valuation::CostBasisInput>> {
+        let iw_out_split = self.get_ironwood_outflow_split()?;
+        Ok(crate::valuation::cost_basis_inputs_with_ironwood_outflows(
+            daily,
+            &iw_out_split,
+        ))
+    }
+
     // -----------------------------------------------------------------------
     // Fees & Caches
     // -----------------------------------------------------------------------

@@ -57,8 +57,8 @@ use crate::store::{
     TxValueDailyRow, UtxoDepthRow, UtxoSurvivalRow,
 };
 use crate::valuation::{
-    self, AdoptionReport, CostBasisInput, DcaFrequency, FoundersValuationSummary,
-    PoolCostBasisReport, PoolPnlReport, RealizedReport, TransparentPnlReport, TxValueHistInput,
+    self, AdoptionReport, DcaFrequency, FoundersValuationSummary, PoolCostBasisReport,
+    PoolPnlReport, RealizedReport, TransparentPnlReport, TxValueHistInput,
     TxValueUsdDistribution, ValuationResponse, ZecDcaReport,
 };
 use crate::verify::{self, SelfAuditReport, VerificationReport, VerifyMode, VerifyOptions};
@@ -1383,7 +1383,9 @@ async fn svc_pool_cost_basis(state: &AppState) -> Result<PoolCostBasisReport, Ap
         let daily = store
             .get_daily_stats(None, None)
             .map_err(ApiError::Internal)?;
-        let inputs: Vec<CostBasisInput> = daily.iter().map(CostBasisInput::from).collect();
+        let inputs = store
+            .load_cost_basis_inputs(&daily)
+            .map_err(ApiError::Internal)?;
         let series = valuation::cost_basis_series(&inputs, &prices);
         let mut report = valuation::build_pool_cost_basis(&series, &source);
         append_partial_history_warning(&mut report.disclosure, &daily, &prices);
@@ -1398,7 +1400,9 @@ async fn svc_realized(state: &AppState) -> Result<RealizedReport, ApiError> {
         let daily = store
             .get_daily_stats(None, None)
             .map_err(ApiError::Internal)?;
-        let inputs: Vec<CostBasisInput> = daily.iter().map(CostBasisInput::from).collect();
+        let inputs = store
+            .load_cost_basis_inputs(&daily)
+            .map_err(ApiError::Internal)?;
         let series = valuation::cost_basis_series(&inputs, &prices);
         let mut report = valuation::build_realized_report(&series, &source);
         append_partial_history_warning(&mut report.disclosure, &daily, &prices);
@@ -1413,7 +1417,9 @@ async fn svc_valuation(state: &AppState) -> Result<ValuationResponse, ApiError> 
         let daily = store
             .get_daily_stats(None, None)
             .map_err(ApiError::Internal)?;
-        let inputs: Vec<CostBasisInput> = daily.iter().map(CostBasisInput::from).collect();
+        let inputs = store
+            .load_cost_basis_inputs(&daily)
+            .map_err(ApiError::Internal)?;
         let series = valuation::cost_basis_series(&inputs, &prices);
         let mut report = valuation::build_valuation_report(&series, &source);
         append_partial_history_warning(&mut report.disclosure, &daily, &prices);
