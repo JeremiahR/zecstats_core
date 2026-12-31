@@ -1278,6 +1278,428 @@ pub fn build_metric_summary(
 }
 
 // ---------------------------------------------------------------------------
+// 10. Canonical Metric Catalog Registry
+// ---------------------------------------------------------------------------
+
+/// Canonical documentation entry for a metric computed by `zecstats_core`.
+///
+/// Used both for programmatic discovery (CLI / HTTP / JSON-RPC catalog
+/// endpoints) and by integration tests enforcing 100% README coverage.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+pub struct MetricDoc {
+    pub id: &'static str,
+    pub name: &'static str,
+    pub category: &'static str,
+    pub requires_price: bool,
+    pub summary: &'static str,
+}
+
+/// Complete registry of every pure on-chain (`requires_price: false`) and
+/// explicitly-disclosed ZEC/USD hybrid (`requires_price: true`) metric
+/// supported by `zecstats_core`.
+pub const METRIC_CATALOG: &[MetricDoc] = &[
+    // --- Supply & Consensus Pools (Pure Node) ---
+    MetricDoc {
+        id: "total_supply",
+        name: "Total Supply",
+        category: "Supply",
+        requires_price: false,
+        summary: "Consensus-monitored total ZEC supply in zatoshis from node chainSupply.",
+    },
+    MetricDoc {
+        id: "pool_balances",
+        name: "Value Pool Balances",
+        category: "Supply",
+        requires_price: false,
+        summary: "End-of-block and end-of-day balances across Transparent, Sprout, Sapling, Orchard, Ironwood, Lockbox, and FDLDF pools.",
+    },
+    MetricDoc {
+        id: "shielded_supply",
+        name: "Shielded Supply",
+        category: "Supply",
+        requires_price: false,
+        summary: "Total ZEC held across Sprout, Sapling, Orchard, and Ironwood shielded value pools.",
+    },
+    MetricDoc {
+        id: "shielding_rate",
+        name: "Shielding Rate (%)",
+        category: "Supply",
+        requires_price: false,
+        summary: "Percentage of total ZEC supply currently held in shielded pools.",
+    },
+    MetricDoc {
+        id: "nsm_balance",
+        name: "Network Sustainability Mechanism (NSM) Balance",
+        category: "Supply",
+        requires_price: false,
+        summary: "ZIP 237 NSM pool balance, cumulative fees burned since NU7, and 24-hour fee removal rate.",
+    },
+    MetricDoc {
+        id: "dev_fund_lockbox",
+        name: "Deferred Dev Fund Lockbox",
+        category: "Supply",
+        requires_price: false,
+        summary: "Cumulative lockbox inflows, disbursements, current balance, and percent paid out.",
+    },
+    MetricDoc {
+        id: "halving_schedule",
+        name: "Block Subsidy & Halving Schedule",
+        category: "Supply",
+        requires_price: false,
+        summary: "Exact consensus subsidy, next halving height, and remaining time across Blossom, Canopy, NU6, NU7, and NU8.",
+    },
+    // --- Transactions & Flows (Pure Node) ---
+    MetricDoc {
+        id: "tx_counts_by_type",
+        name: "Transactions by Privacy Type",
+        category: "Transactions",
+        requires_price: false,
+        summary: "Exact 5-way daily partition: transparent-only, shielding, deshielding, fully-shielded, and mixed.",
+    },
+    MetricDoc {
+        id: "shielded_tx_share",
+        name: "Shielded Share of Transactions",
+        category: "Transactions",
+        requires_price: false,
+        summary: "Share of non-coinbase transactions involving at least one shielded pool.",
+    },
+    MetricDoc {
+        id: "shielded_actions",
+        name: "Shielded Actions & Descriptions",
+        category: "Transactions",
+        requires_price: false,
+        summary: "Daily Sprout JoinSplits, Sapling spends/outputs, Orchard actions (total & fully-shielded), and Ironwood actions.",
+    },
+    MetricDoc {
+        id: "pool_flows",
+        name: "Pool Inflows & Outflows",
+        category: "Transactions",
+        requires_price: false,
+        summary: "Daily gross inflows and outflows in zatoshis for Sprout, Sapling, Orchard, and Ironwood.",
+    },
+    MetricDoc {
+        id: "pool_transfers",
+        name: "Directed Cross-Pool Transfers",
+        category: "Transactions",
+        requires_price: false,
+        summary: "Exact proportional decomposition of per-transaction value transfers between all pool pairs.",
+    },
+    MetricDoc {
+        id: "shielding_histogram",
+        name: "Shielding Size Histogram",
+        category: "Transactions",
+        requires_price: false,
+        summary: "Cumulative shield and deshield transaction counts across 14 canonical ZEC amount buckets.",
+    },
+    MetricDoc {
+        id: "transparent_volume",
+        name: "Transparent Output Volume",
+        category: "Transactions",
+        requires_price: false,
+        summary: "Daily total value paid to legacy and post-quantum transparent outputs.",
+    },
+    MetricDoc {
+        id: "tx_value_distribution",
+        name: "Transparent Transaction Value Distribution",
+        category: "Transactions",
+        requires_price: false,
+        summary: "Daily nearest-rank percentiles (p10..p99.9), mode, and 20-per-decade log10 histograms across transparent, deshield, and all cuts.",
+    },
+    // --- Ironwood Migration (Pure Node) ---
+    MetricDoc {
+        id: "ironwood_migration_sources",
+        name: "Ironwood Migration Source Attribution",
+        category: "Ironwood",
+        requires_price: false,
+        summary: "Per-source-pool attribution of Ironwood inflows separating Orchard/shielded migrations from transparent shields.",
+    },
+    MetricDoc {
+        id: "ironwood_orchard_migration_pct",
+        name: "Orchard-to-Ironwood Migration Progress (%)",
+        category: "Ironwood",
+        requires_price: false,
+        summary: "Share of Orchard's activation-height balance migrated into Ironwood.",
+    },
+    MetricDoc {
+        id: "ironwood_tx_sizes",
+        name: "Ironwood Migration Transaction Sizes",
+        category: "Ironwood",
+        requires_price: false,
+        summary: "Nearest-rank percentiles and empirical CDF of per-transaction Ironwood inflow sizes.",
+    },
+    // --- Mining & Network (Pure Node) ---
+    MetricDoc {
+        id: "emission_and_inflation",
+        name: "Daily Emission & Annualised Inflation",
+        category: "Mining",
+        requires_price: false,
+        summary: "Trailing 7-day average daily ZEC emission and annualised supply inflation rate.",
+    },
+    MetricDoc {
+        id: "difficulty_and_hashrate",
+        name: "Difficulty & Network Hashrate",
+        category: "Mining",
+        requires_price: false,
+        summary: "Daily average mining difficulty and estimated Equihash Sol/s hashrate adjusted for Blossom and NU7 spacing.",
+    },
+    MetricDoc {
+        id: "block_size_and_count",
+        name: "Blocks per Day & Average Block Size",
+        category: "Mining",
+        requires_price: false,
+        summary: "Daily mined block counts and average serialized block size in kilobytes.",
+    },
+    MetricDoc {
+        id: "block_pace_24h",
+        name: "24-Hour Post-NU7 Block Pace",
+        category: "Mining",
+        requires_price: false,
+        summary: "Trailing 24-hour post-NU7 block count and median inter-block arrival gap in seconds.",
+    },
+    MetricDoc {
+        id: "tx_fees",
+        name: "Transaction Fees (Exact Per-Tx)",
+        category: "Mining",
+        requires_price: false,
+        summary: "Daily fee totals, mean, and exact nearest-rank percentiles (min, p10..p99, max) across legacy and V7 transactions.",
+    },
+    MetricDoc {
+        id: "p2p_peer_discovery",
+        name: "P2P Network Peer Discovery",
+        category: "Network",
+        requires_price: false,
+        summary: "Pure Zcash mainnet P2P handshake probing, DNS seed resolution, and BIP 155 addrv2 peer crawling.",
+    },
+    // --- UTXOs, Addresses & Activity (Pure Node) ---
+    MetricDoc {
+        id: "new_transparent_addresses",
+        name: "New Transparent Addresses per Day",
+        category: "UTXO & Addresses",
+        requires_price: false,
+        summary: "Forward-only first-seen daily transparent addresses split by P2PKH, P2SH, and coinbase.",
+    },
+    MetricDoc {
+        id: "utxo_set_and_age_cohorts",
+        name: "Transparent UTXO Set & Age Cohorts",
+        category: "UTXO & Addresses",
+        requires_price: false,
+        summary: "Live transparent UTXO count/value reconciled against node supply and 5 age bands (<30d to 3y+).",
+    },
+    MetricDoc {
+        id: "utxo_cohort_survival",
+        name: "UTXO Weekly Cohort Survival Triangle",
+        category: "UTXO & Addresses",
+        requires_price: false,
+        summary: "Weekly snapshots tracking surviving UTXO count and ZEC value per creation-week cohort.",
+    },
+    MetricDoc {
+        id: "utxo_spend_cohorts",
+        name: "Transparent Spend-Cohort Matrix",
+        category: "UTXO & Addresses",
+        requires_price: false,
+        summary: "Daily `(spend_date, creation_date)` spent value, count, and shielding-spend subset.",
+    },
+    MetricDoc {
+        id: "utxo_depth_from_coinbase",
+        name: "UTXO Depth from Coinbase",
+        category: "UTXO & Addresses",
+        requires_price: false,
+        summary: "Live transparent UTXO distribution by hop distance from coinbase (coinbase, 1 hop, 2-3 hops, 4+ hops).",
+    },
+    MetricDoc {
+        id: "pool_coin_age",
+        name: "Pool Residency Time (Coin Age)",
+        category: "UTXO & Addresses",
+        requires_price: false,
+        summary: "Daily average coin age in days across Transparent, Sprout, Sapling, Orchard, and Ironwood pools.",
+    },
+    MetricDoc {
+        id: "transparent_activity_taxonomy",
+        name: "Transparent Activity 4-Leaf Taxonomy",
+        category: "Activity",
+        requires_price: false,
+        summary: "MECE daily classification into exchanges (sweep-shaped), shielded savings, and transient transparent activity with Ironwood-adjusted 7d direction.",
+    },
+    MetricDoc {
+        id: "shield_hop_sizes",
+        name: "Shield-Bound Hop Sizes",
+        category: "Activity",
+        requires_price: false,
+        summary: "Six daily shield-hop cuts (all/single/sweep plus modal-excluded _norepeat twins) with percentiles and median dwell.",
+    },
+    MetricDoc {
+        id: "largest_transparent_wallets",
+        name: "Largest Transparent Wallets",
+        category: "UTXO & Addresses",
+        requires_price: false,
+        summary: "Per-address balances and UTXO counts resolved from the top 2,000 live transparent UTXOs.",
+    },
+    MetricDoc {
+        id: "founders_reward_onchain",
+        name: "Founders' Reward Schedule & Unmoved Balances",
+        category: "Supply",
+        requires_price: false,
+        summary: "Exact block-level Founders' Reward issuance attribution (2.1M ZEC) and live balances across all 48 consensus addresses.",
+    },
+    MetricDoc {
+        id: "address_balance_history",
+        name: "Arbitrary Address Balance History",
+        category: "UTXO & Addresses",
+        requires_price: false,
+        summary: "Replayed daily transparent balance history for user-selected addresses verified against getaddressbalance.",
+    },
+    // --- Privacy, Forensics & Anomalies (Pure Node / Optional Price) ---
+    MetricDoc {
+        id: "orchard_turnstile_forensics",
+        name: "Orchard Turnstile Forensics & Inflation Suspicion Index",
+        category: "Privacy & Forensics",
+        requires_price: false,
+        summary: "Turnstile balance conservation audit, lagged shield/deshield correlation profile, Benford MAD, post-disclosure extraction, and composite ISI.",
+    },
+    MetricDoc {
+        id: "amount_usage_and_suggest",
+        name: "4-Sig-Fig Amount Usage & Blend-In Suggestions",
+        category: "Privacy & Forensics",
+        requires_price: false,
+        summary: "Recent 365-day rounded shield/deshield amount frequencies and nearest blend-in amount suggestions.",
+    },
+    MetricDoc {
+        id: "privacy_round_suggestions",
+        name: "Round-Amount Anonymity Set Leaders",
+        category: "Privacy & Forensics",
+        requires_price: false,
+        summary: "Ranked anonymity-set counts across the 21 canonical round ZEC amounts grouped by order of magnitude.",
+    },
+    MetricDoc {
+        id: "wall_of_shame",
+        name: "Wall of Shame Round-Trip Detector",
+        category: "Privacy & Forensics",
+        requires_price: false,
+        summary: "Distinctive shield-to-deshield round-trip matching within 7 days in pure-ZEC mode (or ZEC+USD mode when prices are loaded).",
+    },
+    MetricDoc {
+        id: "onchain_news_anomalies",
+        name: "On-Chain News & Anomaly Detection",
+        category: "Privacy & Forensics",
+        requires_price: false,
+        summary: "Trailing 30-day z-score anomalies, 7-day movers, cross-pool migrations, ATHs, and 5% shielding milestones (with optional ZEC/USD price alerts).",
+    },
+    // --- Hybrid On-Chain + ZEC/USD Price Metrics (Explicitly Disclosed) ---
+    MetricDoc {
+        id: "zec_usd_prices",
+        name: "ZEC/USD Spot & Daily Price History",
+        category: "Valuation (ZEC/USD)",
+        requires_price: true,
+        summary: "User-configured ZEC/USD daily close history and spot quote from CoinMetrics, Kraken, Coinbase, CoinGecko, Zecstats, Custom URL, or local CSV.",
+    },
+    MetricDoc {
+        id: "market_cap_and_fdv",
+        name: "Market Cap & Fully Diluted Valuation (USD)",
+        category: "Valuation (ZEC/USD)",
+        requires_price: true,
+        summary: "Circulating supply and 21M ZEC cap valued at ZEC/USD spot or daily close.",
+    },
+    MetricDoc {
+        id: "pool_cost_basis",
+        name: "Per-Pool Average Acquisition Price",
+        category: "Valuation (ZEC/USD)",
+        requires_price: true,
+        summary: "Running average USD cost basis for Transparent, Sprout, Sapling, Orchard, and Ironwood pools.",
+    },
+    MetricDoc {
+        id: "realized_cap_and_price",
+        name: "Realized Capitalization & Realized Price",
+        category: "Valuation (ZEC/USD)",
+        requires_price: true,
+        summary: "Chain-wide realized cap and realized price derived from the shared 5-pool cost-basis walk.",
+    },
+    MetricDoc {
+        id: "mvrv_and_zscore",
+        name: "MVRV Ratio & Expanding-Sigma MVRV Z-Score",
+        category: "Valuation (ZEC/USD)",
+        requires_price: true,
+        summary: "Market-value-to-realized-value ratio, expanding-window MVRV Z-Score, and ZEC-native 5th/95th percentile bands.",
+    },
+    MetricDoc {
+        id: "nupl",
+        name: "Net Unrealized Profit/Loss (NUPL)",
+        category: "Valuation (ZEC/USD)",
+        requires_price: true,
+        summary: "Daily `(market_cap - realized_cap) / market_cap` with ZEC-native 5th/95th percentile bands.",
+    },
+    MetricDoc {
+        id: "puell_multiple",
+        name: "Puell Multiple",
+        category: "Valuation (ZEC/USD)",
+        requires_price: true,
+        summary: "Daily Δsupply USD issuance divided by its trailing 365-day moving average with ZEC-native 5th/95th bands.",
+    },
+    MetricDoc {
+        id: "thermocap",
+        name: "Thermocap & Market-Cap-to-Thermocap",
+        category: "Valuation (ZEC/USD)",
+        requires_price: true,
+        summary: "Cumulative historical USD value of newly issued ZEC and its ratio to market cap.",
+    },
+    MetricDoc {
+        id: "transparent_utxo_pnl",
+        name: "Transparent UTXO Profitability (P&L)",
+        category: "Valuation (ZEC/USD)",
+        requires_price: true,
+        summary: "Percent of transparent ZEC/UTXOs in profit, unrealized USD P&L, transparent realized price, and cost-basis histogram.",
+    },
+    MetricDoc {
+        id: "pool_pnl",
+        name: "5-Pool Profitability Distribution",
+        category: "Valuation (ZEC/USD)",
+        requires_price: true,
+        summary: "Per-pool percent in profit, realized price, MVRV, and 50-buckets/decade log-price histograms across all five pools.",
+    },
+    MetricDoc {
+        id: "founders_reward_usd",
+        name: "Founders' Reward Historical USD Valuation",
+        category: "Valuation (ZEC/USD)",
+        requires_price: true,
+        summary: "Day-by-day historical USD valuation of the 2.1M ZEC Founders' Reward with honest unpriced tracking.",
+    },
+    MetricDoc {
+        id: "adoption_beta_index",
+        name: "Price-Adjusted Adoption Beta Indexes",
+        category: "Valuation (ZEC/USD)",
+        requires_price: true,
+        summary: "48-month OLS log-change price-elasticity fits and price-adjusted adoption indexes against spot and realized prices.",
+    },
+    MetricDoc {
+        id: "zec_dca_simulator",
+        name: "ZEC/USD Dollar-Cost Averaging (DCA) Simulator",
+        category: "Valuation (ZEC/USD)",
+        requires_price: true,
+        summary: "Daily/weekly/monthly/quarterly DCA backtest with XIRR, Sharpe, Sortino, annualized volatility, and downside deviation.",
+    },
+    MetricDoc {
+        id: "tx_value_usd_distribution",
+        name: "USD-Rebinned Transaction Value Distribution",
+        category: "Valuation (ZEC/USD)",
+        requires_price: true,
+        summary: "Quarter-decade USD histogram, 20-per-decade sampled CDF, and pooled nearest-rank USD percentiles.",
+    },
+    MetricDoc {
+        id: "daily_fees_usd",
+        name: "Daily Transaction Fees (USD)",
+        category: "Valuation (ZEC/USD)",
+        requires_price: true,
+        summary: "Total daily on-chain transaction fees valued in USD.",
+    },
+    MetricDoc {
+        id: "ironwood_usd_rate",
+        name: "Daily Ironwood Migration Rate (USD)",
+        category: "Valuation (ZEC/USD)",
+        requires_price: true,
+        summary: "Daily Ironwood migration inflow valued in USD.",
+    },
+];
+
+// ---------------------------------------------------------------------------
 // Unit Tests
 // ---------------------------------------------------------------------------
 
@@ -2361,5 +2783,32 @@ mod tests {
         assert_eq!(iw.len(), 2);
         assert_eq!(iw[1].pool_size_zat, 0);
         assert_eq!(iw[1].avg_age_days, 0.0);
+    }
+
+    #[test]
+    fn metric_catalog_has_unique_ids_and_both_pure_and_priced_entries() {
+        let mut seen = std::collections::HashSet::new();
+        let mut pure_count = 0usize;
+        let mut priced_count = 0usize;
+
+        for doc in METRIC_CATALOG {
+            assert!(!doc.id.is_empty(), "metric id must be non-empty");
+            assert!(!doc.name.is_empty(), "metric name must be non-empty");
+            assert!(!doc.category.is_empty(), "metric category must be non-empty");
+            assert!(!doc.summary.is_empty(), "metric summary must be non-empty");
+            assert!(
+                seen.insert(doc.id),
+                "duplicate metric id in METRIC_CATALOG: {}",
+                doc.id
+            );
+            if doc.requires_price {
+                priced_count += 1;
+            } else {
+                pure_count += 1;
+            }
+        }
+
+        assert!(pure_count >= 35, "expected comprehensive pure-node catalog");
+        assert!(priced_count >= 15, "expected comprehensive ZEC/USD catalog");
     }
 }

@@ -28,22 +28,39 @@ use futures::future::join_all;
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use tokio::sync::Semaphore;
+use tokio::sync::{Mutex, RwLock, Semaphore};
 use tower_http::compression::CompressionLayer;
 use tower_http::cors::{Any, CorsLayer};
 
+use crate::consensus::{FoundersDayInput, LAST_FR_HEIGHT};
 use crate::extract;
 use crate::indexer::{self, SyncOptions};
 use crate::metrics::{
-    self, DevFundReport, FoundersReport, IronwoodReport, MetricSnapshot, NsmReport,
+    self, DevFundReport, FoundersReport, IronwoodReport, MetricDoc, MetricSnapshot, NsmReport,
     OrchardTurnstileReport,
 };
 use crate::model::{
     BlockStats, DailyFeeStats, DailyNewAddresses, DailyPoolCoinAge, DailyShieldHopStats,
-    DailyStats, PoolTransfer, TipSnapshot, UtxoCohortRow,
+    DailyStats, FlowDirection, PoolTransfer, TipSnapshot, UtxoCohortRow,
+};
+use crate::prices::{
+    ConfigurablePriceClient, DailyPrice, PriceConfig, PriceDisclosure, PriceProvider,
+    PriceSourceKind, SpotPrice,
+};
+use crate::privacy::{
+    self, AmountSuggestReport, BlockPace, NewsEvent, OrchardForensicsReport,
+    PrivacySuggestionsReport, ShameIncident,
 };
 use crate::rpc::ZcashRpc;
-use crate::store::{DailyPoolTransfer, Store, StoreStatus};
+use crate::store::{
+    ActivityReport, AddrWatchSummary, DailyPoolTransfer, LargestWalletsReport, Store, StoreStatus,
+    TxValueDailyRow, UtxoDepthRow, UtxoSurvivalRow,
+};
+use crate::valuation::{
+    self, AdoptionReport, CostBasisInput, DcaFrequency, FoundersValuationSummary,
+    PoolCostBasisReport, PoolPnlReport, RealizedReport, TransparentPnlReport, TxValueHistInput,
+    TxValueUsdDistribution, ValuationResponse, ZecDcaReport,
+};
 use crate::verify::{self, SelfAuditReport, VerificationReport, VerifyMode, VerifyOptions};
 
 /// Maximum HTTP request body size accepted by the server (2 MiB).
@@ -79,6 +96,18 @@ const RPC_TOO_MANY_REQUESTS: i64 = -32029;
 /// Default allowed target origin for `/v1/verify` and `zecmetrics.verify`.
 pub const DEFAULT_ALLOWED_VERIFY_ORIGIN: &str = "https://zecstats.com";
 
+/// Plain-English error message returned (HTTP 404 / JSON-RPC `-32004`) by
+/// hybrid on-chain + ZEC/USD endpoints when no prices are cached.
+const NO_CACHED_PRICES_MSG: &str =
+    "no ZEC/USD prices cached; configure --price-source and run 'zecstats_core sync --prices'";
+
+/// Number of recent shield/deshield samples included in `/v1/privacy-suggestions`.
+const PRIVACY_SUGGESTIONS_RECENT_LIMIT: usize = 100;
+
+/// Latest acceptable starting UTC date for full genesis-cumulative history
+/// (`daily_stats` and `daily_prices`).
+const PARTIAL_HISTORY_GENESIS_CUTOFF: &str = "2016-11-05";
+
 // ---------------------------------------------------------------------------
 // Public Configuration, State, and DTO Types
 // ---------------------------------------------------------------------------
@@ -96,6 +125,9 @@ pub struct ServerConfig {
     pub enable_sync: bool,
     /// Options passed to [`indexer::sync_all`] on every background tick.
     pub sync_options: SyncOptions,
+    /// Optional external ZEC/USD price feed configuration (default
+    /// [`PriceSourceKind::None`], pure on-chain mode).
+    pub price_config: PriceConfig,
     /// When `false` (default), `/v1/verify` and `zecmetrics.verify` only allow
     /// origins listed in `allowed_verify_origins` and reject private/loopback
     /// targets to prevent SSRF.
@@ -112,6 +144,7 @@ impl Default for ServerConfig {
             sync_interval_secs: 60,
             enable_sync: true,
             sync_options: SyncOptions::default(),
+            price_config: PriceConfig::default(),
             allow_any_verify_target: false,
             allowed_verify_origins: vec![DEFAULT_ALLOWED_VERIFY_ORIGIN.to_string()],
         }
@@ -123,6 +156,8 @@ impl Default for ServerConfig {
 pub struct AppState {
     pub rpc: Arc<dyn ZcashRpc>,
     pub store: Store,
+    /// Optional external ZEC/USD price feed provider.
+    pub price_provider: Option<Arc<dyn PriceProvider>>,
     /// Single-permit concurrency gate serializing heavy `audit` / `verify` calls.
     pub heavy_op_gate: Arc<Semaphore>,
     /// Allow arbitrary remote verification targets (disables origin allowlist
@@ -131,6 +166,14 @@ pub struct AppState {
     /// Allowed `scheme://host[:port]` origins when `allow_any_verify_target` is
     /// `false`.
     pub allowed_verify_origins: Vec<String>,
+    /// Height-keyed cache for `/v1/privacy-suggestions` (`(max_block_height, report)`).
+    pub privacy_suggestions_cache: Arc<RwLock<Option<(i64, PrivacySuggestionsReport)>>>,
+    /// Single-flight rebuild guard for `/v1/privacy-suggestions`.
+    pub privacy_suggestions_rebuild: Arc<Mutex<()>>,
+    /// Height-keyed cache for `/v1/orchard-forensics` (`(max_block_height, report)`).
+    pub orchard_forensics_cache: Arc<RwLock<Option<(i64, OrchardForensicsReport)>>>,
+    /// Single-flight rebuild guard for `/v1/orchard-forensics`.
+    pub orchard_forensics_rebuild: Arc<Mutex<()>>,
 }
 
 impl AppState {
@@ -140,10 +183,21 @@ impl AppState {
         Self {
             rpc,
             store,
+            price_provider: None,
             heavy_op_gate: Arc::new(Semaphore::new(1)),
             allow_any_verify_target: false,
             allowed_verify_origins: vec![DEFAULT_ALLOWED_VERIFY_ORIGIN.to_string()],
+            privacy_suggestions_cache: Arc::new(RwLock::new(None)),
+            privacy_suggestions_rebuild: Arc::new(Mutex::new(())),
+            orchard_forensics_cache: Arc::new(RwLock::new(None)),
+            orchard_forensics_rebuild: Arc::new(Mutex::new(())),
         }
+    }
+
+    /// Attach a ZEC/USD [`PriceProvider`] to this application state.
+    pub fn with_price_provider(mut self, p: Arc<dyn PriceProvider>) -> Self {
+        self.price_provider = Some(p);
+        self
     }
 
     /// Override the remote verification SSRF/origin policy.
@@ -192,6 +246,22 @@ pub struct VerifyRequest {
     pub max_mismatches_per_endpoint: Option<usize>,
 }
 
+/// Response body returned by `GET /v1/tx-values` and `zecmetrics.txValues`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct TxValuesResponse {
+    pub class: String,
+    pub days: Vec<TxValueDailyRow>,
+    pub usd_distribution: Option<TxValueUsdDistribution>,
+}
+
+/// Response body returned by `GET /v1/prices` and `zecmetrics.prices`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct PricesResponse {
+    pub disclosure: PriceDisclosure,
+    pub spot: Option<SpotPrice>,
+    pub daily: Vec<DailyPrice>,
+}
+
 #[derive(Debug, Clone, Default, Deserialize)]
 struct DateRangeQuery {
     #[serde(default)]
@@ -220,6 +290,121 @@ struct ShieldHopsQuery {
     to: Option<String>,
 }
 
+#[derive(Debug, Clone, Default, Deserialize)]
+struct ActivityQuery {
+    #[serde(default)]
+    window: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+struct TxValuesQuery {
+    #[serde(default)]
+    class: Option<String>,
+    #[serde(default)]
+    from: Option<String>,
+    #[serde(default)]
+    to: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+struct UtxoSurvivalQuery {
+    #[serde(default, deserialize_with = "deserialize_opt_bool_flexible")]
+    latest: Option<bool>,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+struct LimitQuery {
+    #[serde(default)]
+    limit: Option<usize>,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+struct AmountSuggestQuery {
+    #[serde(default)]
+    amount: Option<f64>,
+    #[serde(default, alias = "direction")]
+    dir: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+struct NewsQuery {
+    #[serde(default)]
+    theme: Option<String>,
+    #[serde(default)]
+    limit: Option<usize>,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+struct DcaQuery {
+    #[serde(default)]
+    start: Option<String>,
+    #[serde(default)]
+    amount: Option<f64>,
+    #[serde(default)]
+    freq: Option<String>,
+}
+
+fn deserialize_opt_bool_flexible<'de, D>(deserializer: D) -> Result<Option<bool>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    struct FlexibleBoolVisitor;
+
+    impl<'de> serde::de::Visitor<'de> for FlexibleBoolVisitor {
+        type Value = Option<bool>;
+
+        fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str("a boolean, 0/1 integer, or true/false/0/1 string")
+        }
+
+        fn visit_none<E: serde::de::Error>(self) -> Result<Self::Value, E> {
+            Ok(None)
+        }
+
+        fn visit_unit<E: serde::de::Error>(self) -> Result<Self::Value, E> {
+            Ok(None)
+        }
+
+        fn visit_some<D2: serde::Deserializer<'de>>(
+            self,
+            deserializer: D2,
+        ) -> Result<Self::Value, D2::Error> {
+            deserializer.deserialize_any(self)
+        }
+
+        fn visit_bool<E: serde::de::Error>(self, v: bool) -> Result<Self::Value, E> {
+            Ok(Some(v))
+        }
+
+        fn visit_i64<E: serde::de::Error>(self, v: i64) -> Result<Self::Value, E> {
+            match v {
+                0 => Ok(Some(false)),
+                1 => Ok(Some(true)),
+                _ => Err(E::custom(format!("expected 0 or 1, got {v}"))),
+            }
+        }
+
+        fn visit_u64<E: serde::de::Error>(self, v: u64) -> Result<Self::Value, E> {
+            match v {
+                0 => Ok(Some(false)),
+                1 => Ok(Some(true)),
+                _ => Err(E::custom(format!("expected 0 or 1, got {v}"))),
+            }
+        }
+
+        fn visit_str<E: serde::de::Error>(self, v: &str) -> Result<Self::Value, E> {
+            match v.trim().to_ascii_lowercase().as_str() {
+                "" => Ok(None),
+                "1" | "true" | "yes" => Ok(Some(true)),
+                "0" | "false" | "no" => Ok(Some(false)),
+                other => Err(E::custom(format!("invalid boolean value '{other}'"))),
+            }
+        }
+    }
+
+    deserializer.deserialize_option(FlexibleBoolVisitor)
+}
+
 // ---------------------------------------------------------------------------
 // Router & Server Entry Points
 // ---------------------------------------------------------------------------
@@ -246,6 +431,28 @@ pub fn router(state: AppState) -> Router {
         .route("/v1/founders", get(handle_founders))
         .route("/v1/orchard-turnstile", get(handle_orchard_turnstile))
         .route("/v1/metrics", get(handle_metrics))
+        .route("/v1/catalog", get(handle_catalog))
+        .route("/v1/block-pace", get(handle_block_pace))
+        .route("/v1/activity", get(handle_activity))
+        .route("/v1/tx-values", get(handle_tx_values))
+        .route("/v1/utxo-survival", get(handle_utxo_survival))
+        .route("/v1/utxo-depth", get(handle_utxo_depth))
+        .route("/v1/largest-wallets", get(handle_largest_wallets))
+        .route("/v1/orchard-forensics", get(handle_orchard_forensics))
+        .route("/v1/amount-suggest", get(handle_amount_suggest))
+        .route("/v1/privacy-suggestions", get(handle_privacy_suggestions))
+        .route("/v1/wall-of-shame", get(handle_wall_of_shame))
+        .route("/v1/news", get(handle_news))
+        .route("/v1/address-history/{address}", get(handle_address_history))
+        .route("/v1/prices", get(handle_prices))
+        .route("/v1/pool-cost-basis", get(handle_pool_cost_basis))
+        .route("/v1/realized", get(handle_realized))
+        .route("/v1/valuation", get(handle_valuation))
+        .route("/v1/pnl", get(handle_pnl))
+        .route("/v1/pool-pnl", get(handle_pool_pnl))
+        .route("/v1/founders-valuation", get(handle_founders_valuation))
+        .route("/v1/adoption", get(handle_adoption))
+        .route("/v1/dca", get(handle_dca))
         .route("/v1/audit", get(handle_audit))
         .route("/v1/verify", post(handle_verify))
         .route("/rpc", post(handle_jsonrpc))
@@ -253,7 +460,8 @@ pub fn router(state: AppState) -> Router {
         .layer(CompressionLayer::new())
         .layer(
             CorsLayer::new()
-                .allow_methods([Method::GET, Method::OPTIONS])
+                .allow_methods([Method::GET, Method::POST, Method::OPTIONS])
+                .allow_headers([header::CONTENT_TYPE, header::ACCEPT])
                 .allow_origin(Any),
         )
         .with_state(state)
@@ -266,6 +474,16 @@ pub async fn serve(
     store: Store,
     config: ServerConfig,
 ) -> anyhow::Result<()> {
+    let price_provider: Option<Arc<dyn PriceProvider>> =
+        if config.price_config.source != PriceSourceKind::None {
+            Some(Arc::new(
+                ConfigurablePriceClient::new(config.price_config.clone())
+                    .context("failed to initialize ZEC/USD price provider")?,
+            ))
+        } else {
+            None
+        };
+
     // Bind first so readiness/health probes succeed immediately.
     let listener = tokio::net::TcpListener::bind(&config.bind)
         .await
@@ -278,6 +496,7 @@ pub async fn serve(
         local_addr = ?local_addr,
         enable_sync = config.enable_sync,
         sync_interval_secs = interval_secs,
+        price_source = %config.price_config.source,
         "zecstats_core server listening"
     );
 
@@ -287,6 +506,7 @@ pub async fn serve(
         let sync_rpc = Arc::clone(&rpc);
         let sync_store = store.clone();
         let sync_opts = config.sync_options.clone();
+        let sync_prices_provider = price_provider.clone();
         let mut rx = shutdown_rx;
 
         Some(tokio::spawn(async move {
@@ -296,6 +516,25 @@ pub async fn serve(
             loop {
                 tokio::select! {
                     _ = ticker.tick() => {
+                        if let Some(ref provider) = sync_prices_provider {
+                            match indexer::sync_prices(provider.as_ref(), &sync_store, None, None).await {
+                                Ok(written) => {
+                                    tracing::info!(
+                                        source = provider.source_name(),
+                                        prices_written = written,
+                                        "background price sync completed"
+                                    );
+                                }
+                                Err(err) => {
+                                    tracing::warn!(
+                                        source = provider.source_name(),
+                                        error = %err,
+                                        "background price sync failed"
+                                    );
+                                }
+                            }
+                        }
+
                         match indexer::sync_all(sync_rpc.as_ref(), &sync_store, &sync_opts).await {
                             Ok(report) => {
                                 tracing::info!(
@@ -324,10 +563,13 @@ pub async fn serve(
         None
     };
 
-    let state = AppState::new(rpc, store).with_verify_policy(
+    let mut state = AppState::new(rpc, store).with_verify_policy(
         config.allow_any_verify_target,
         config.allowed_verify_origins.clone(),
     );
+    if let Some(provider) = price_provider {
+        state = state.with_price_provider(provider);
+    }
     let app = router(state);
     let serve_result = axum::serve(listener, app)
         .with_graceful_shutdown(shutdown_signal())
@@ -374,10 +616,10 @@ impl IntoResponse for ApiError {
                 (StatusCode::TOO_MANY_REQUESTS, Json(json!({ "error": msg }))).into_response()
             }
             Self::Internal(err) => {
-                tracing::warn!(error = %err, "API request failed");
+                tracing::warn!(error = %err, "internal server error");
                 (
                     StatusCode::INTERNAL_SERVER_ERROR,
-                    Json(json!({ "error": err.to_string() })),
+                    Json(json!({ "error": "internal server error" })),
                 )
                     .into_response()
             }
@@ -394,6 +636,70 @@ where
         .await
         .map_err(|err| ApiError::Internal(anyhow!("store worker task failed: {err}")))?
         .map_err(ApiError::Internal)
+}
+
+async fn run_store_result<T, F>(store: Store, f: F) -> Result<T, ApiError>
+where
+    T: Send + 'static,
+    F: FnOnce(&Store) -> Result<T, ApiError> + Send + 'static,
+{
+    tokio::task::spawn_blocking(move || f(&store))
+        .await
+        .map_err(|err| ApiError::Internal(anyhow!("store worker task failed: {err}")))?
+}
+
+fn require_cached_prices(
+    store: &Store,
+) -> Result<(std::collections::BTreeMap<String, f64>, String), ApiError> {
+    let (prices, source) = store.get_daily_price_map().map_err(ApiError::Internal)?;
+    if prices.is_empty() {
+        return Err(ApiError::NotFound(NO_CACHED_PRICES_MSG.to_string()));
+    }
+    Ok((prices, source))
+}
+
+/// Resolve the reference ZEC/USD spot price, using the cached spot quote only
+/// when it comes from the same `daily_source` and its UTC date is at least as
+/// recent as the newest cached daily close; otherwise falls back to the newest
+/// positive close in `prices` paired with `daily_source`.
+pub fn resolve_spot_or_latest_close(
+    store: &Store,
+    prices: &std::collections::BTreeMap<String, f64>,
+    daily_source: &str,
+) -> anyhow::Result<Option<(f64, String)>> {
+    let latest_daily_date = prices.keys().next_back().map(String::as_str);
+    if let Some(spot) = store.get_spot_price()?
+        && spot.zec_usd.is_finite()
+        && spot.zec_usd > 0.0
+        && spot.source == daily_source
+        && spot.timestamp.get(..10) >= latest_daily_date
+    {
+        return Ok(Some((spot.zec_usd, spot.source)));
+    }
+    let latest = prices
+        .values()
+        .rev()
+        .copied()
+        .find(|p| p.is_finite() && *p > 0.0);
+    Ok(latest.map(|p| (p, daily_source.to_string())))
+}
+
+fn append_partial_history_warning(
+    disclosure: &mut PriceDisclosure,
+    daily: &[DailyStats],
+    prices: &std::collections::BTreeMap<String, f64>,
+) {
+    let first_daily = daily.first().map(|d| d.date.as_str());
+    let first_price = prices.keys().next().map(String::as_str);
+    let daily_partial = first_daily.is_none_or(|d| d > PARTIAL_HISTORY_GENESIS_CUTOFF);
+    let price_partial = first_price.is_none_or(|d| d > PARTIAL_HISTORY_GENESIS_CUTOFF);
+    if daily_partial || price_partial {
+        disclosure.note.push_str(&format!(
+            " WARNING: partial local history (daily_stats starts {}, daily_prices starts {}); genesis-cumulative cost-basis, valuation, and P&L metrics require full history starting on or before {PARTIAL_HISTORY_GENESIS_CUTOFF}.",
+            first_daily.unwrap_or("none"),
+            first_price.unwrap_or("none"),
+        ));
+    }
 }
 
 fn non_empty(opt: Option<String>) -> Option<String> {
@@ -426,6 +732,11 @@ fn parse_date_range(q: DateRangeQuery) -> Result<(Option<String>, Option<String>
     if let Some(ref t) = to {
         validate_date("to", t)?;
     }
+    if let (Some(f), Some(t)) = (&from, &to)
+        && f > t
+    {
+        return Err(format!("invalid date range: from ({f}) is after to ({t})"));
+    }
     Ok((from, to))
 }
 
@@ -453,6 +764,12 @@ fn parse_pool_transfers_range(
         }
         (None, None) => None,
     };
+
+    if let (Some(f), Some(t)) = (&effective_from, &to)
+        && f > t
+    {
+        return Err(format!("invalid date range: from ({f}) is after to ({t})"));
+    }
 
     Ok((effective_from, to))
 }
@@ -586,6 +903,14 @@ fn build_verify_options(req: VerifyRequest, state: &AppState) -> Result<VerifyOp
         validate_date("to_date", t)?;
     }
     opts.to_date = to_date;
+
+    if let (Some(f), Some(t)) = (&opts.from_date, &opts.to_date)
+        && f > t
+    {
+        return Err(format!(
+            "invalid date range: from_date ({f}) is after to_date ({t})"
+        ));
+    }
 
     Ok(opts)
 }
@@ -799,6 +1124,425 @@ async fn svc_metrics(state: &AppState) -> Result<Vec<MetricSnapshot>, ApiError> 
     .await
 }
 
+fn svc_catalog() -> Vec<MetricDoc> {
+    metrics::METRIC_CATALOG.to_vec()
+}
+
+async fn svc_block_pace(state: &AppState) -> Result<Option<BlockPace>, ApiError> {
+    run_store(state.store.clone(), Store::get_block_pace_24h).await
+}
+
+async fn svc_activity(state: &AppState, q: ActivityQuery) -> Result<ActivityReport, ApiError> {
+    let window = match non_empty(q.window) {
+        None => "weekly",
+        Some(w) => match w.to_ascii_lowercase().as_str() {
+            "daily" => "daily",
+            "weekly" => "weekly",
+            "monthly" => "monthly",
+            other => {
+                return Err(ApiError::BadRequest(format!(
+                    "invalid window '{other}' (expected daily, weekly, or monthly)"
+                )));
+            }
+        },
+    };
+    run_store(state.store.clone(), move |store| {
+        store.load_activity_report(window)
+    })
+    .await
+}
+
+async fn svc_tx_values(state: &AppState, q: TxValuesQuery) -> Result<TxValuesResponse, ApiError> {
+    let class = match non_empty(q.class) {
+        None => "all".to_string(),
+        Some(c) => match c.to_ascii_lowercase().as_str() {
+            "transparent" => "transparent".to_string(),
+            "deshield" => "deshield".to_string(),
+            "all" => "all".to_string(),
+            other => {
+                return Err(ApiError::BadRequest(format!(
+                    "invalid class '{other}' (expected transparent, deshield, or all)"
+                )));
+            }
+        },
+    };
+    let (from, to) = parse_date_range(DateRangeQuery {
+        from: q.from,
+        to: q.to,
+    })
+    .map_err(ApiError::BadRequest)?;
+
+    run_store(state.store.clone(), move |store| {
+        let days = store.get_tx_value_daily(Some(&class), from.as_deref(), to.as_deref())?;
+        let (price_map, price_source) = store.get_daily_price_map()?;
+        let usd_distribution = if !price_map.is_empty() {
+            let hist = store.get_tx_value_hist(Some(&class), from.as_deref(), to.as_deref())?;
+            let inputs: Vec<TxValueHistInput> = hist.iter().map(TxValueHistInput::from).collect();
+            Some(valuation::rebin_tx_values_usd(
+                &inputs,
+                &price_map,
+                &price_source,
+            ))
+        } else {
+            None
+        };
+        Ok(TxValuesResponse {
+            class,
+            days,
+            usd_distribution,
+        })
+    })
+    .await
+}
+
+async fn svc_utxo_survival(
+    state: &AppState,
+    q: UtxoSurvivalQuery,
+) -> Result<Vec<UtxoSurvivalRow>, ApiError> {
+    let latest_only = q.latest.unwrap_or(false);
+    run_store(state.store.clone(), move |store| {
+        store.get_utxo_survival(latest_only)
+    })
+    .await
+}
+
+async fn svc_utxo_depth(state: &AppState, q: DateRangeQuery) -> Result<Vec<UtxoDepthRow>, ApiError> {
+    let (from, to) = parse_date_range(q).map_err(ApiError::BadRequest)?;
+    run_store(state.store.clone(), move |store| {
+        store.get_utxo_depth(from.as_deref(), to.as_deref())
+    })
+    .await
+}
+
+async fn svc_largest_wallets(
+    state: &AppState,
+    q: LimitQuery,
+) -> Result<LargestWalletsReport, ApiError> {
+    let limit = q.limit.unwrap_or(50).clamp(1, 200);
+    run_store(state.store.clone(), move |store| {
+        store.load_largest_wallets(limit)
+    })
+    .await
+}
+
+async fn svc_orchard_forensics(state: &AppState) -> Result<OrchardForensicsReport, ApiError> {
+    let tip_h = run_store(state.store.clone(), |store| {
+        Ok(store.min_max_block_height()?.map(|(_, hi)| hi).unwrap_or(-1))
+    })
+    .await?;
+
+    if let Some((cached_h, ref rep)) = *state.orchard_forensics_cache.read().await
+        && cached_h == tip_h
+    {
+        return Ok(rep.clone());
+    }
+
+    let _guard = state.orchard_forensics_rebuild.lock().await;
+    if let Some((cached_h, ref rep)) = *state.orchard_forensics_cache.read().await
+        && cached_h == tip_h
+    {
+        return Ok(rep.clone());
+    }
+
+    let rep = run_store(state.store.clone(), Store::load_orchard_forensics).await?;
+    *state.orchard_forensics_cache.write().await = Some((tip_h, rep.clone()));
+    Ok(rep)
+}
+
+async fn svc_amount_suggest(
+    state: &AppState,
+    q: AmountSuggestQuery,
+) -> Result<AmountSuggestReport, ApiError> {
+    let amount = q
+        .amount
+        .ok_or_else(|| ApiError::BadRequest("missing required parameter 'amount'".to_string()))?;
+    let direction = match non_empty(q.dir) {
+        None => FlowDirection::Shield,
+        Some(d) => match d.to_ascii_lowercase().as_str() {
+            "shield" => FlowDirection::Shield,
+            "deshield" => FlowDirection::Deshield,
+            other => {
+                return Err(ApiError::BadRequest(format!(
+                    "invalid dir '{other}' (expected 'shield' or 'deshield')"
+                )));
+            }
+        },
+    };
+    run_store_result(state.store.clone(), move |store| {
+        let usage = store.get_amount_usage().map_err(ApiError::Internal)?;
+        privacy::suggest_amounts(&usage, amount, direction)
+            .map_err(|e| ApiError::BadRequest(e.to_string()))
+    })
+    .await
+}
+
+async fn svc_privacy_suggestions(state: &AppState) -> Result<PrivacySuggestionsReport, ApiError> {
+    let tip_h = run_store(state.store.clone(), |store| {
+        Ok(store.min_max_block_height()?.map(|(_, hi)| hi).unwrap_or(-1))
+    })
+    .await?;
+
+    if let Some((cached_h, ref rep)) = *state.privacy_suggestions_cache.read().await
+        && cached_h == tip_h
+    {
+        return Ok(rep.clone());
+    }
+
+    let _guard = state.privacy_suggestions_rebuild.lock().await;
+    if let Some((cached_h, ref rep)) = *state.privacy_suggestions_cache.read().await
+        && cached_h == tip_h
+    {
+        return Ok(rep.clone());
+    }
+
+    let rep = run_store(state.store.clone(), |store| {
+        store.load_privacy_suggestions(PRIVACY_SUGGESTIONS_RECENT_LIMIT)
+    })
+    .await?;
+    *state.privacy_suggestions_cache.write().await = Some((tip_h, rep.clone()));
+    Ok(rep)
+}
+
+async fn svc_wall_of_shame(
+    state: &AppState,
+    q: LimitQuery,
+) -> Result<Vec<ShameIncident>, ApiError> {
+    let limit = q.limit.unwrap_or(100).clamp(1, 500);
+    run_store(state.store.clone(), move |store| {
+        store.get_wall_of_shame(limit)
+    })
+    .await
+}
+
+async fn svc_news(state: &AppState, q: NewsQuery) -> Result<Vec<NewsEvent>, ApiError> {
+    let theme = non_empty(q.theme);
+    let limit = q.limit.unwrap_or(50).clamp(1, 200);
+    run_store(state.store.clone(), move |store| {
+        store.get_news_events(theme.as_deref(), limit)
+    })
+    .await
+}
+
+async fn svc_address_history(
+    state: &AppState,
+    address: String,
+) -> Result<AddrWatchSummary, ApiError> {
+    let addr = address.trim().to_string();
+    if addr.is_empty() {
+        return Err(ApiError::BadRequest(
+            "parameter 'address' must not be empty".to_string(),
+        ));
+    }
+    run_store_result(state.store.clone(), move |store| {
+        if store
+            .get_addr_watch_progress(&addr)
+            .map_err(ApiError::Internal)?
+            .is_none()
+        {
+            return Err(ApiError::NotFound(format!(
+                "address '{addr}' is not synced in addr_watch_progress"
+            )));
+        }
+        store
+            .load_addr_watch_history(&addr)
+            .map_err(ApiError::Internal)
+    })
+    .await
+}
+
+async fn svc_prices(state: &AppState, q: DateRangeQuery) -> Result<PricesResponse, ApiError> {
+    let (from, to) = parse_date_range(q).map_err(ApiError::BadRequest)?;
+    run_store_result(state.store.clone(), move |store| {
+        let spot = store.get_spot_price().map_err(ApiError::Internal)?;
+        let (all_prices, daily_source) = store.get_daily_price_map().map_err(ApiError::Internal)?;
+        if spot.is_none() && all_prices.is_empty() {
+            return Err(ApiError::NotFound(NO_CACHED_PRICES_MSG.to_string()));
+        }
+        let daily = store
+            .get_daily_prices(from.as_deref(), to.as_deref())
+            .map_err(ApiError::Internal)?;
+        let source = if !daily_source.is_empty() {
+            daily_source
+        } else {
+            spot.as_ref()
+                .map(|s| s.source.clone())
+                .unwrap_or_else(|| "external".to_string())
+        };
+        Ok(PricesResponse {
+            disclosure: PriceDisclosure::new(source),
+            spot,
+            daily,
+        })
+    })
+    .await
+}
+
+async fn svc_pool_cost_basis(state: &AppState) -> Result<PoolCostBasisReport, ApiError> {
+    run_store_result(state.store.clone(), |store| {
+        let (prices, source) = require_cached_prices(store)?;
+        let daily = store
+            .get_daily_stats(None, None)
+            .map_err(ApiError::Internal)?;
+        let inputs: Vec<CostBasisInput> = daily.iter().map(CostBasisInput::from).collect();
+        let series = valuation::cost_basis_series(&inputs, &prices);
+        let mut report = valuation::build_pool_cost_basis(&series, &source);
+        append_partial_history_warning(&mut report.disclosure, &daily, &prices);
+        Ok(report)
+    })
+    .await
+}
+
+async fn svc_realized(state: &AppState) -> Result<RealizedReport, ApiError> {
+    run_store_result(state.store.clone(), |store| {
+        let (prices, source) = require_cached_prices(store)?;
+        let daily = store
+            .get_daily_stats(None, None)
+            .map_err(ApiError::Internal)?;
+        let inputs: Vec<CostBasisInput> = daily.iter().map(CostBasisInput::from).collect();
+        let series = valuation::cost_basis_series(&inputs, &prices);
+        let mut report = valuation::build_realized_report(&series, &source);
+        append_partial_history_warning(&mut report.disclosure, &daily, &prices);
+        Ok(report)
+    })
+    .await
+}
+
+async fn svc_valuation(state: &AppState) -> Result<ValuationResponse, ApiError> {
+    run_store_result(state.store.clone(), |store| {
+        let (prices, source) = require_cached_prices(store)?;
+        let daily = store
+            .get_daily_stats(None, None)
+            .map_err(ApiError::Internal)?;
+        let inputs: Vec<CostBasisInput> = daily.iter().map(CostBasisInput::from).collect();
+        let series = valuation::cost_basis_series(&inputs, &prices);
+        let mut report = valuation::build_valuation_report(&series, &source);
+        append_partial_history_warning(&mut report.disclosure, &daily, &prices);
+        Ok(report)
+    })
+    .await
+}
+
+async fn svc_pnl(state: &AppState) -> Result<TransparentPnlReport, ApiError> {
+    run_store_result(state.store.clone(), |store| {
+        let (prices, daily_source) = require_cached_prices(store)?;
+        let (price_now, source) = resolve_spot_or_latest_close(store, &prices, &daily_source)
+            .map_err(ApiError::Internal)?
+            .ok_or_else(|| ApiError::NotFound(NO_CACHED_PRICES_MSG.to_string()))?;
+        let daily = store
+            .get_daily_stats(None, None)
+            .map_err(ApiError::Internal)?;
+        let cohorts = store.get_utxo_pnl_cohorts().map_err(ApiError::Internal)?;
+        let mut report = valuation::build_transparent_pnl(&cohorts, &prices, price_now, &source)
+            .ok_or_else(|| {
+                ApiError::NotFound(
+                    "no priced transparent UTXO cohorts available; run 'zecstats_core sync --utxo --derived'"
+                        .to_string(),
+                )
+            })?;
+        append_partial_history_warning(&mut report.disclosure, &daily, &prices);
+        Ok(report)
+    })
+    .await
+}
+
+async fn svc_pool_pnl(state: &AppState) -> Result<PoolPnlReport, ApiError> {
+    run_store_result(state.store.clone(), |store| {
+        let (prices, daily_source) = require_cached_prices(store)?;
+        let (price_now, source) = resolve_spot_or_latest_close(store, &prices, &daily_source)
+            .map_err(ApiError::Internal)?
+            .ok_or_else(|| ApiError::NotFound(NO_CACHED_PRICES_MSG.to_string()))?;
+        let daily = store
+            .get_daily_stats(None, None)
+            .map_err(ApiError::Internal)?;
+        let cohorts = store.get_utxo_pnl_cohorts().map_err(ApiError::Internal)?;
+        let mut report = valuation::build_pool_pnl(&daily, &cohorts, &prices, price_now, &source)
+            .ok_or_else(|| ApiError::NotFound(NO_CACHED_PRICES_MSG.to_string()))?;
+        append_partial_history_warning(&mut report.disclosure, &daily, &prices);
+        Ok(report)
+    })
+    .await
+}
+
+async fn svc_founders_valuation(state: &AppState) -> Result<FoundersValuationSummary, ApiError> {
+    run_store_result(state.store.clone(), |store| {
+        let (prices, source) = require_cached_prices(store)?;
+        let daily = store
+            .get_daily_stats(None, None)
+            .map_err(ApiError::Internal)?;
+        let inputs: Vec<FoundersDayInput> = daily
+            .iter()
+            .filter(|d| d.block_start <= LAST_FR_HEIGHT)
+            .map(|d| FoundersDayInput {
+                date: d.date.clone(),
+                block_start: d.block_start,
+                block_end: d.block_end,
+            })
+            .collect();
+        Ok(valuation::value_founders_reward(&inputs, &prices, &source))
+    })
+    .await
+}
+
+async fn svc_adoption(state: &AppState) -> Result<AdoptionReport, ApiError> {
+    run_store_result(state.store.clone(), |store| {
+        let (prices, source) = require_cached_prices(store)?;
+        let daily = store
+            .get_daily_stats(None, None)
+            .map_err(ApiError::Internal)?;
+        let addresses = store
+            .get_daily_new_addresses(None, None)
+            .map_err(ApiError::Internal)?;
+        let include_new_addresses = !addresses.is_empty();
+        let inputs = valuation::build_adoption_inputs(&daily, &addresses, &prices);
+        Ok(valuation::build_adoption_report(
+            &inputs,
+            include_new_addresses,
+            &source,
+        ))
+    })
+    .await
+}
+
+async fn svc_dca(state: &AppState, q: DcaQuery) -> Result<ZecDcaReport, ApiError> {
+    let start = match non_empty(q.start) {
+        Some(s) => validate_date("start", &s).map_err(ApiError::BadRequest)?,
+        None => valuation::zec_launch_date(),
+    };
+    let amount = q.amount.unwrap_or(100.0);
+    if !amount.is_finite() || amount <= 0.0 || amount > 1e12 {
+        return Err(ApiError::BadRequest(
+            "invalid amount (expected finite number > 0 and <= 1e12)".to_string(),
+        ));
+    }
+    let freq = match non_empty(q.freq) {
+        None => DcaFrequency::Monthly,
+        Some(f) => match f.to_ascii_lowercase().as_str() {
+            "daily" => DcaFrequency::Daily,
+            "weekly" => DcaFrequency::Weekly,
+            "monthly" => DcaFrequency::Monthly,
+            "quarterly" => DcaFrequency::Quarterly,
+            other => {
+                return Err(ApiError::BadRequest(format!(
+                    "invalid freq '{other}' (expected daily, weekly, monthly, or quarterly)"
+                )));
+            }
+        },
+    };
+
+    run_store_result(state.store.clone(), move |store| {
+        let (prices, source) = require_cached_prices(store)?;
+        let end = prices
+            .keys()
+            .rev()
+            .find_map(|d| NaiveDate::parse_from_str(d, "%Y-%m-%d").ok())
+            .ok_or_else(|| ApiError::NotFound(NO_CACHED_PRICES_MSG.to_string()))?;
+        Ok(valuation::build_zec_dca_report(
+            &prices, start, end, amount, freq, &source,
+        ))
+    })
+    .await
+}
+
 async fn svc_audit(state: &AppState) -> Result<SelfAuditReport, ApiError> {
     let _permit = state.heavy_op_gate.clone().try_acquire_owned().map_err(|_| {
         ApiError::TooManyRequests(
@@ -943,6 +1687,139 @@ async fn handle_metrics(
     State(state): State<AppState>,
 ) -> Result<Json<Vec<MetricSnapshot>>, ApiError> {
     Ok(Json(svc_metrics(&state).await?))
+}
+
+async fn handle_catalog() -> Json<Vec<MetricDoc>> {
+    Json(svc_catalog())
+}
+
+async fn handle_block_pace(
+    State(state): State<AppState>,
+) -> Result<Json<Option<BlockPace>>, ApiError> {
+    Ok(Json(svc_block_pace(&state).await?))
+}
+
+async fn handle_activity(
+    State(state): State<AppState>,
+    Query(q): Query<ActivityQuery>,
+) -> Result<Json<ActivityReport>, ApiError> {
+    Ok(Json(svc_activity(&state, q).await?))
+}
+
+async fn handle_tx_values(
+    State(state): State<AppState>,
+    Query(q): Query<TxValuesQuery>,
+) -> Result<Json<TxValuesResponse>, ApiError> {
+    Ok(Json(svc_tx_values(&state, q).await?))
+}
+
+async fn handle_utxo_survival(
+    State(state): State<AppState>,
+    Query(q): Query<UtxoSurvivalQuery>,
+) -> Result<Json<Vec<UtxoSurvivalRow>>, ApiError> {
+    Ok(Json(svc_utxo_survival(&state, q).await?))
+}
+
+async fn handle_utxo_depth(
+    State(state): State<AppState>,
+    Query(q): Query<DateRangeQuery>,
+) -> Result<Json<Vec<UtxoDepthRow>>, ApiError> {
+    Ok(Json(svc_utxo_depth(&state, q).await?))
+}
+
+async fn handle_largest_wallets(
+    State(state): State<AppState>,
+    Query(q): Query<LimitQuery>,
+) -> Result<Json<LargestWalletsReport>, ApiError> {
+    Ok(Json(svc_largest_wallets(&state, q).await?))
+}
+
+async fn handle_orchard_forensics(
+    State(state): State<AppState>,
+) -> Result<Json<OrchardForensicsReport>, ApiError> {
+    Ok(Json(svc_orchard_forensics(&state).await?))
+}
+
+async fn handle_amount_suggest(
+    State(state): State<AppState>,
+    Query(q): Query<AmountSuggestQuery>,
+) -> Result<Json<AmountSuggestReport>, ApiError> {
+    Ok(Json(svc_amount_suggest(&state, q).await?))
+}
+
+async fn handle_privacy_suggestions(
+    State(state): State<AppState>,
+) -> Result<Json<PrivacySuggestionsReport>, ApiError> {
+    Ok(Json(svc_privacy_suggestions(&state).await?))
+}
+
+async fn handle_wall_of_shame(
+    State(state): State<AppState>,
+    Query(q): Query<LimitQuery>,
+) -> Result<Json<Vec<ShameIncident>>, ApiError> {
+    Ok(Json(svc_wall_of_shame(&state, q).await?))
+}
+
+async fn handle_news(
+    State(state): State<AppState>,
+    Query(q): Query<NewsQuery>,
+) -> Result<Json<Vec<NewsEvent>>, ApiError> {
+    Ok(Json(svc_news(&state, q).await?))
+}
+
+async fn handle_address_history(
+    State(state): State<AppState>,
+    Path(address): Path<String>,
+) -> Result<Json<AddrWatchSummary>, ApiError> {
+    Ok(Json(svc_address_history(&state, address).await?))
+}
+
+async fn handle_prices(
+    State(state): State<AppState>,
+    Query(q): Query<DateRangeQuery>,
+) -> Result<Json<PricesResponse>, ApiError> {
+    Ok(Json(svc_prices(&state, q).await?))
+}
+
+async fn handle_pool_cost_basis(
+    State(state): State<AppState>,
+) -> Result<Json<PoolCostBasisReport>, ApiError> {
+    Ok(Json(svc_pool_cost_basis(&state).await?))
+}
+
+async fn handle_realized(State(state): State<AppState>) -> Result<Json<RealizedReport>, ApiError> {
+    Ok(Json(svc_realized(&state).await?))
+}
+
+async fn handle_valuation(
+    State(state): State<AppState>,
+) -> Result<Json<ValuationResponse>, ApiError> {
+    Ok(Json(svc_valuation(&state).await?))
+}
+
+async fn handle_pnl(State(state): State<AppState>) -> Result<Json<TransparentPnlReport>, ApiError> {
+    Ok(Json(svc_pnl(&state).await?))
+}
+
+async fn handle_pool_pnl(State(state): State<AppState>) -> Result<Json<PoolPnlReport>, ApiError> {
+    Ok(Json(svc_pool_pnl(&state).await?))
+}
+
+async fn handle_founders_valuation(
+    State(state): State<AppState>,
+) -> Result<Json<FoundersValuationSummary>, ApiError> {
+    Ok(Json(svc_founders_valuation(&state).await?))
+}
+
+async fn handle_adoption(State(state): State<AppState>) -> Result<Json<AdoptionReport>, ApiError> {
+    Ok(Json(svc_adoption(&state).await?))
+}
+
+async fn handle_dca(
+    State(state): State<AppState>,
+    Query(q): Query<DcaQuery>,
+) -> Result<Json<ZecDcaReport>, ApiError> {
+    Ok(Json(svc_dca(&state, q).await?))
 }
 
 async fn handle_audit(State(state): State<AppState>) -> Result<Json<SelfAuditReport>, ApiError> {
@@ -1173,8 +2050,8 @@ async fn process_rpc_item(state: &AppState, item: Value) -> Option<JsonRpcRespon
         Err(RpcDispatchError::TooManyRequests(msg)) => {
             JsonRpcResponse::err(id, RPC_TOO_MANY_REQUESTS, "Too many requests", Some(msg))
         }
-        Err(RpcDispatchError::Internal(msg)) => {
-            JsonRpcResponse::err(id, RPC_INTERNAL_ERROR, "Internal error", Some(msg))
+        Err(RpcDispatchError::Internal) => {
+            JsonRpcResponse::err(id, RPC_INTERNAL_ERROR, "Internal error", None)
         }
     })
 }
@@ -1184,7 +2061,7 @@ enum RpcDispatchError {
     InvalidParams(String),
     NotFound(String),
     TooManyRequests(String),
-    Internal(String),
+    Internal,
 }
 
 impl From<ApiError> for RpcDispatchError {
@@ -1193,7 +2070,10 @@ impl From<ApiError> for RpcDispatchError {
             ApiError::BadRequest(msg) => Self::InvalidParams(msg),
             ApiError::NotFound(msg) => Self::NotFound(msg),
             ApiError::TooManyRequests(msg) => Self::TooManyRequests(msg),
-            ApiError::Internal(e) => Self::Internal(e.to_string()),
+            ApiError::Internal(e) => {
+                tracing::warn!(error = %e, "internal server error");
+                Self::Internal
+            }
         }
     }
 }
@@ -1254,9 +2134,55 @@ fn parse_block_height_params(params: Option<Value>) -> Result<u64, RpcDispatchEr
     }
 }
 
+fn parse_address_params(params: Option<Value>) -> Result<String, RpcDispatchError> {
+    let val = params.ok_or_else(|| {
+        RpcDispatchError::InvalidParams("missing required parameter 'address'".to_string())
+    })?;
+    let raw = match val {
+        Value::Object(map) => map
+            .get("address")
+            .and_then(Value::as_str)
+            .map(ToOwned::to_owned)
+            .ok_or_else(|| {
+                RpcDispatchError::InvalidParams(
+                    "parameter 'address' must be a non-empty string".to_string(),
+                )
+            })?,
+        Value::Array(arr) => {
+            if arr.len() != 1 {
+                return Err(RpcDispatchError::InvalidParams(
+                    "positional params for zecmetrics.addressHistory must be [address]".to_string(),
+                ));
+            }
+            arr[0]
+                .as_str()
+                .map(ToOwned::to_owned)
+                .ok_or_else(|| {
+                    RpcDispatchError::InvalidParams(
+                        "parameter 'address' must be a non-empty string".to_string(),
+                    )
+                })?
+        }
+        _ => {
+            return Err(RpcDispatchError::InvalidParams(
+                "params must be {\"address\": \"...\"} or [\"...\"]".to_string(),
+            ));
+        }
+    };
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err(RpcDispatchError::InvalidParams(
+            "parameter 'address' must be a non-empty string".to_string(),
+        ));
+    }
+    Ok(trimmed.to_string())
+}
+
 fn to_rpc_value<T: Serialize>(val: T) -> Result<Value, RpcDispatchError> {
-    serde_json::to_value(val)
-        .map_err(|e| RpcDispatchError::Internal(format!("serialization error: {e}")))
+    serde_json::to_value(val).map_err(|e| {
+        tracing::warn!(error = %e, "JSON-RPC serialization error");
+        RpcDispatchError::Internal
+    })
 }
 
 async fn dispatch_rpc_method(
@@ -1328,6 +2254,94 @@ async fn dispatch_rpc_method(
         "zecmetrics.metrics" => {
             ensure_no_params(params)?;
             to_rpc_value(svc_metrics(state).await?)
+        }
+        "zecmetrics.catalog" => {
+            ensure_no_params(params)?;
+            to_rpc_value(svc_catalog())
+        }
+        "zecmetrics.blockPace" => {
+            ensure_no_params(params)?;
+            to_rpc_value(svc_block_pace(state).await?)
+        }
+        "zecmetrics.activity" => {
+            let q: ActivityQuery = parse_optional_params(params)?;
+            to_rpc_value(svc_activity(state, q).await?)
+        }
+        "zecmetrics.txValues" => {
+            let q: TxValuesQuery = parse_optional_params(params)?;
+            to_rpc_value(svc_tx_values(state, q).await?)
+        }
+        "zecmetrics.utxoSurvival" => {
+            let q: UtxoSurvivalQuery = parse_optional_params(params)?;
+            to_rpc_value(svc_utxo_survival(state, q).await?)
+        }
+        "zecmetrics.utxoDepth" => {
+            let q: DateRangeQuery = parse_optional_params(params)?;
+            to_rpc_value(svc_utxo_depth(state, q).await?)
+        }
+        "zecmetrics.largestWallets" => {
+            let q: LimitQuery = parse_optional_params(params)?;
+            to_rpc_value(svc_largest_wallets(state, q).await?)
+        }
+        "zecmetrics.orchardForensics" => {
+            ensure_no_params(params)?;
+            to_rpc_value(svc_orchard_forensics(state).await?)
+        }
+        "zecmetrics.amountSuggest" => {
+            let q: AmountSuggestQuery = parse_optional_params(params)?;
+            to_rpc_value(svc_amount_suggest(state, q).await?)
+        }
+        "zecmetrics.privacySuggestions" => {
+            ensure_no_params(params)?;
+            to_rpc_value(svc_privacy_suggestions(state).await?)
+        }
+        "zecmetrics.wallOfShame" => {
+            let q: LimitQuery = parse_optional_params(params)?;
+            to_rpc_value(svc_wall_of_shame(state, q).await?)
+        }
+        "zecmetrics.news" => {
+            let q: NewsQuery = parse_optional_params(params)?;
+            to_rpc_value(svc_news(state, q).await?)
+        }
+        "zecmetrics.addressHistory" => {
+            let address = parse_address_params(params)?;
+            to_rpc_value(svc_address_history(state, address).await?)
+        }
+        "zecmetrics.prices" => {
+            let q: DateRangeQuery = parse_optional_params(params)?;
+            to_rpc_value(svc_prices(state, q).await?)
+        }
+        "zecmetrics.poolCostBasis" => {
+            ensure_no_params(params)?;
+            to_rpc_value(svc_pool_cost_basis(state).await?)
+        }
+        "zecmetrics.realized" => {
+            ensure_no_params(params)?;
+            to_rpc_value(svc_realized(state).await?)
+        }
+        "zecmetrics.valuation" => {
+            ensure_no_params(params)?;
+            to_rpc_value(svc_valuation(state).await?)
+        }
+        "zecmetrics.pnl" => {
+            ensure_no_params(params)?;
+            to_rpc_value(svc_pnl(state).await?)
+        }
+        "zecmetrics.poolPnl" => {
+            ensure_no_params(params)?;
+            to_rpc_value(svc_pool_pnl(state).await?)
+        }
+        "zecmetrics.foundersValuation" => {
+            ensure_no_params(params)?;
+            to_rpc_value(svc_founders_valuation(state).await?)
+        }
+        "zecmetrics.adoption" => {
+            ensure_no_params(params)?;
+            to_rpc_value(svc_adoption(state).await?)
+        }
+        "zecmetrics.dca" => {
+            let q: DcaQuery = parse_optional_params(params)?;
+            to_rpc_value(svc_dca(state, q).await?)
         }
         "zecmetrics.audit" => {
             ensure_no_params(params)?;
@@ -2023,10 +3037,698 @@ mod tests {
         assert_eq!(cfg.bind, "127.0.0.1:8080");
         assert_eq!(cfg.sync_interval_secs, 60);
         assert!(cfg.enable_sync);
+        assert_eq!(cfg.price_config.source, PriceSourceKind::None);
         assert!(!cfg.allow_any_verify_target);
         assert_eq!(
             cfg.allowed_verify_origins,
             vec![DEFAULT_ALLOWED_VERIFY_ORIGIN.to_string()]
         );
+    }
+
+    async fn seed_extended_analytics(state: &AppState, h1: i64) {
+        use std::collections::HashMap;
+
+        use crate::model::TransparentActivityRow;
+        use crate::privacy::AmountUsageRow;
+        use crate::store::{
+            AddrWatchTxDelta, LargestWalletRow, SurvivalCohortCounts, TxTransparentValueRow,
+        };
+
+        let store = &state.store;
+
+        // Add a second block within 24h on 2026-11-07 so /v1/block-pace returns Some(BlockPace).
+        let t_extra = 1_794_009_600 + 25;
+        let h_extra = h1 + 10;
+        let s_extra =
+            cumulative_scheduled_issuance_zat(h_extra) - INITIAL_NSM_BALANCE_ZAT - 26_000;
+        let b_extra = make_nu7_block(h_extra, t_extra, s_extra, 2 * ZAT);
+        let (stats_extra, flows_extra) = extract::extract_block_stats(&b_extra);
+        let transfers_extra = extract::decompose_block_pool_transfers(&b_extra);
+        store
+            .write_block_batch(
+                &[crate::store::BlockBatchEntry {
+                    stats: stats_extra,
+                    flows: flows_extra,
+                    pool_transfers: transfers_extra,
+                    ironwood_sources: Vec::new(),
+                    ironwood_txs: Vec::new(),
+                    date: "2026-11-07".to_string(),
+                }],
+                None,
+            )
+            .unwrap();
+        indexer::aggregate_dirty_days(store).unwrap();
+
+        // Activity & rollup
+        store
+            .write_activity_batch(
+                &[
+                    TransparentActivityRow {
+                        height: h1,
+                        tx_idx: 1,
+                        vin_idx: 0,
+                        date: "2026-11-06".to_string(),
+                        value_zat: 5 * ZAT,
+                        dwell_secs: crate::consensus::SAVINGS_MIN_SECS + 100,
+                        is_shield: true,
+                        origin_deshielded: false,
+                        is_sweep_shaped: false,
+                    },
+                    TransparentActivityRow {
+                        height: h1 + 1,
+                        tx_idx: 1,
+                        vin_idx: 0,
+                        date: "2026-11-07".to_string(),
+                        value_zat: 8 * ZAT,
+                        dwell_secs: 300,
+                        is_shield: false,
+                        origin_deshielded: false,
+                        is_sweep_shaped: true,
+                    },
+                ],
+                None,
+                Some(h1 + 1),
+            )
+            .unwrap();
+        store.recompute_activity_rollup_for_date("2026-11-06").unwrap();
+        store.recompute_activity_rollup_for_date("2026-11-07").unwrap();
+
+        // Tx values
+        store
+            .write_tx_value_batch(
+                &[
+                    TxTransparentValueRow {
+                        height: h1,
+                        tx_idx: 1,
+                        date: "2026-11-06".to_string(),
+                        value_zat: 5 * ZAT,
+                        t_inputs: 1,
+                        t_outputs: 1,
+                        shields: false,
+                        deshields: false,
+                    },
+                    TxTransparentValueRow {
+                        height: h1 + 1,
+                        tx_idx: 1,
+                        date: "2026-11-07".to_string(),
+                        value_zat: 12 * ZAT,
+                        t_inputs: 0,
+                        t_outputs: 1,
+                        shields: false,
+                        deshields: true,
+                    },
+                ],
+                None,
+                Some(h1 + 1),
+            )
+            .unwrap();
+        store.recompute_tx_values_for_date("2026-11-06").unwrap();
+        store.recompute_tx_values_for_date("2026-11-07").unwrap();
+
+        // UTXO survival (2 snapshots so ?latest=1 filters cleanly)
+        store
+            .write_survival_snapshot(
+                "2026-11-02",
+                &[(
+                    "2026-10-26".to_string(),
+                    SurvivalCohortCounts {
+                        original_count: 10,
+                        original_zat: 100 * ZAT,
+                        surviving_count: 8,
+                        surviving_zat: 80 * ZAT,
+                    },
+                )],
+            )
+            .unwrap();
+        store
+            .write_survival_snapshot(
+                "2026-11-09",
+                &[(
+                    "2026-10-26".to_string(),
+                    SurvivalCohortCounts {
+                        original_count: 10,
+                        original_zat: 100 * ZAT,
+                        surviving_count: 6,
+                        surviving_zat: 60 * ZAT,
+                    },
+                )],
+            )
+            .unwrap();
+
+        // UTXO depth
+        let mut depth_map = HashMap::new();
+        depth_map.insert((1u64, 0u32), (0u8, 50 * ZAT));
+        depth_map.insert((2u64, 0u32), (1u8, 25 * ZAT));
+        store.write_depth_snapshot("2026-11-07", &depth_map).unwrap();
+
+        // Live UTXOs + P&L cohorts
+        store
+            .apply_utxo_batch(
+                &[],
+                &[
+                    ("utxo_tx_1".to_string(), 0, 10 * ZAT, h1),
+                    ("utxo_tx_2".to_string(), 0, 20 * ZAT, h1 + 1),
+                ],
+                h1 + 1,
+            )
+            .unwrap();
+        store.rebuild_pnl_cohorts().unwrap();
+
+        // Largest wallets
+        store
+            .replace_largest_wallets(&[
+                LargestWalletRow {
+                    address: "t1WhaleAlpha".to_string(),
+                    script_type: "pubkeyhash".to_string(),
+                    balance_zat: 500 * ZAT,
+                    utxo_count: 3,
+                    updated_at: "2026-11-07T00:00:00Z".to_string(),
+                },
+                LargestWalletRow {
+                    address: "t1WhaleBeta".to_string(),
+                    script_type: "scripthash".to_string(),
+                    balance_zat: 200 * ZAT,
+                    utxo_count: 1,
+                    updated_at: "2026-11-07T00:00:00Z".to_string(),
+                },
+            ])
+            .unwrap();
+
+        // Amount usage
+        store
+            .replace_amount_usage(&[
+                AmountUsageRow {
+                    rounded_zat: 5 * ZAT,
+                    shield_count: 12,
+                    deshield_count: 4,
+                },
+                AmountUsageRow {
+                    rounded_zat: 10 * ZAT,
+                    shield_count: 30,
+                    deshield_count: 9,
+                },
+            ])
+            .unwrap();
+
+        // Wall of Shame
+        store
+            .replace_wall_of_shame(&[
+                ShameIncident {
+                    shield_height: h1,
+                    shield_time: 1_793_923_200,
+                    shield_pool: Pool::Orchard,
+                    deshield_height: h1 + 1,
+                    deshield_time: 1_794_009_600,
+                    deshield_pool: Pool::Orchard,
+                    amount_zat: 133_742_000_000,
+                    deshield_zat: 133_740_000_000,
+                    shield_usd: None,
+                    deshield_usd: None,
+                    mode: "zec".to_string(),
+                    match_pct: 0.0015,
+                    gap_seconds: 86_400,
+                },
+                ShameIncident {
+                    shield_height: h1,
+                    shield_time: 1_793_923_200,
+                    shield_pool: Pool::Sapling,
+                    deshield_height: h1 + 1,
+                    deshield_time: 1_794_009_600,
+                    deshield_pool: Pool::Sapling,
+                    amount_zat: 42_190_000_000,
+                    deshield_zat: 42_190_000_000,
+                    shield_usd: None,
+                    deshield_usd: None,
+                    mode: "zec".to_string(),
+                    match_pct: 0.0,
+                    gap_seconds: 86_400,
+                },
+            ])
+            .unwrap();
+
+        // News events
+        store
+            .replace_news_events(&[
+                NewsEvent {
+                    date: "2026-11-07".to_string(),
+                    event_type: "tx_volume_spike".to_string(),
+                    theme: "tx".to_string(),
+                    severity: "major".to_string(),
+                    importance: 88.0,
+                    headline: "Transaction spike".to_string(),
+                    body: "Daily tx count jumped.".to_string(),
+                    chart_id: "tx".to_string(),
+                    metric_value: 25_000.0,
+                    z_score: 4.1,
+                },
+                NewsEvent {
+                    date: "2026-11-06".to_string(),
+                    event_type: "shielding_milestone".to_string(),
+                    theme: "shielded".to_string(),
+                    severity: "major".to_string(),
+                    importance: 85.0,
+                    headline: "Shielding milestone".to_string(),
+                    body: "Shielded share crossed 25%.".to_string(),
+                    chart_id: "shielding-rate".to_string(),
+                    metric_value: 25.4,
+                    z_score: 0.0,
+                },
+            ])
+            .unwrap();
+
+        // Watched address history
+        store
+            .apply_addr_watch_chunk(
+                "t1WatchedAddress123",
+                &[AddrWatchTxDelta {
+                    txid: "watch_tx_1".to_string(),
+                    height: h1,
+                    time: 1_793_923_200,
+                    outputs: vec![(0, 7 * ZAT)],
+                    spends: vec![],
+                }],
+            )
+            .unwrap();
+        store
+            .update_addr_watch_progress("t1WatchedAddress123", h1 + 1, Some(true))
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn rest_new_pure_node_endpoints_and_missing_price_404s() {
+        let (app, state, h1, _h3) = build_seeded_app().await;
+        seed_extended_analytics(&state, h1).await;
+
+        // 1. GET /v1/catalog
+        let (st, body, _) = send_get(&app, "/v1/catalog").await;
+        assert_eq!(st, StatusCode::OK);
+        let catalog: Vec<Value> = serde_json::from_str(&body).unwrap();
+        assert_eq!(catalog.len(), metrics::METRIC_CATALOG.len());
+        assert!(catalog.iter().any(|m| m["requires_price"] == false));
+        assert!(catalog.iter().any(|m| m["requires_price"] == true));
+
+        // 2. GET /v1/block-pace
+        let (st, body, _) = send_get(&app, "/v1/block-pace").await;
+        assert_eq!(st, StatusCode::OK);
+        let pace: Option<BlockPace> = serde_json::from_str(&body).unwrap();
+        let pace = pace.expect("expected 24h block pace");
+        assert_eq!(pace.blocks_24h, 2);
+        assert_eq!(pace.median_gap_secs, 25);
+
+        // 3. GET /v1/activity
+        let (st, body, _) = send_get(&app, "/v1/activity").await;
+        assert_eq!(st, StatusCode::OK);
+        let act: ActivityReport = serde_json::from_str(&body).unwrap();
+        assert_eq!(act.window, "weekly");
+        assert_eq!(act.buckets.shielded_savings.last_7d.value_zat, 5 * ZAT);
+        assert_eq!(act.buckets.exchanges.last_7d.value_zat, 8 * ZAT);
+
+        let (st, body, _) = send_get(&app, "/v1/activity?window=daily").await;
+        assert_eq!(st, StatusCode::OK);
+        let act_daily: ActivityReport = serde_json::from_str(&body).unwrap();
+        assert_eq!(act_daily.window, "daily");
+
+        let (st, _, _) = send_get(&app, "/v1/activity?window=invalid").await;
+        assert_eq!(st, StatusCode::BAD_REQUEST);
+
+        // 4. GET /v1/tx-values (without prices -> usd_distribution is None)
+        let (st, body, _) = send_get(&app, "/v1/tx-values?class=all").await;
+        assert_eq!(st, StatusCode::OK);
+        let txv: TxValuesResponse = serde_json::from_str(&body).unwrap();
+        assert_eq!(txv.class, "all");
+        assert_eq!(txv.days.len(), 2);
+        assert!(txv.usd_distribution.is_none());
+
+        // 5. GET /v1/utxo-survival (?latest=1 vs full)
+        let (st, body, _) = send_get(&app, "/v1/utxo-survival").await;
+        assert_eq!(st, StatusCode::OK);
+        let surv_all: Vec<UtxoSurvivalRow> = serde_json::from_str(&body).unwrap();
+        assert_eq!(surv_all.len(), 2);
+
+        let (st, body, _) = send_get(&app, "/v1/utxo-survival?latest=1").await;
+        assert_eq!(st, StatusCode::OK);
+        let surv_latest: Vec<UtxoSurvivalRow> = serde_json::from_str(&body).unwrap();
+        assert_eq!(surv_latest.len(), 1);
+        assert_eq!(surv_latest[0].snapshot_week, "2026-11-09");
+
+        // 6. GET /v1/utxo-depth
+        let (st, body, _) =
+            send_get(&app, "/v1/utxo-depth?from=2026-11-07&to=2026-11-07").await;
+        assert_eq!(st, StatusCode::OK);
+        let depth: Vec<UtxoDepthRow> = serde_json::from_str(&body).unwrap();
+        assert_eq!(depth.len(), 2);
+        assert_eq!(depth[0].depth_bucket, "coinbase");
+
+        // 7. GET /v1/largest-wallets (?limit=1)
+        let (st, body, _) = send_get(&app, "/v1/largest-wallets?limit=1").await;
+        assert_eq!(st, StatusCode::OK);
+        let wallets: LargestWalletsReport = serde_json::from_str(&body).unwrap();
+        assert_eq!(wallets.wallet_count, 1);
+        assert_eq!(wallets.wallets[0].address, "t1WhaleAlpha");
+
+        // 8. GET /v1/orchard-forensics
+        let (st, body, _) = send_get(&app, "/v1/orchard-forensics").await;
+        assert_eq!(st, StatusCode::OK);
+        let forensics: OrchardForensicsReport = serde_json::from_str(&body).unwrap();
+        assert!(!forensics.turnstile.ever_negative);
+
+        // 9. GET /v1/amount-suggest
+        let (st, body, _) = send_get(&app, "/v1/amount-suggest?amount=5&dir=shield").await;
+        assert_eq!(st, StatusCode::OK);
+        let suggest: AmountSuggestReport = serde_json::from_str(&body).unwrap();
+        assert_eq!(suggest.direction, FlowDirection::Shield);
+        assert_eq!(suggest.yours.unwrap().count, 12);
+
+        let (st, _, _) = send_get(&app, "/v1/amount-suggest").await;
+        assert_eq!(st, StatusCode::BAD_REQUEST);
+        let (st, _, _) = send_get(&app, "/v1/amount-suggest?amount=5&dir=bogus").await;
+        assert_eq!(st, StatusCode::BAD_REQUEST);
+
+        // 10. GET /v1/privacy-suggestions
+        let (st, body, _) = send_get(&app, "/v1/privacy-suggestions").await;
+        assert_eq!(st, StatusCode::OK);
+        let priv_sug: PrivacySuggestionsReport = serde_json::from_str(&body).unwrap();
+        assert!(priv_sug.shield_total >= 2);
+
+        // 11. GET /v1/wall-of-shame
+        let (st, body, _) = send_get(&app, "/v1/wall-of-shame?limit=1").await;
+        assert_eq!(st, StatusCode::OK);
+        let shame: Vec<ShameIncident> = serde_json::from_str(&body).unwrap();
+        assert_eq!(shame.len(), 1);
+        assert_eq!(shame[0].mode, "zec");
+
+        // 12. GET /v1/news
+        let (st, body, _) = send_get(&app, "/v1/news?theme=tx&limit=10").await;
+        assert_eq!(st, StatusCode::OK);
+        let news: Vec<NewsEvent> = serde_json::from_str(&body).unwrap();
+        assert_eq!(news.len(), 1);
+        assert_eq!(news[0].theme, "tx");
+
+        // 13. GET /v1/address-history/{address} (synced -> 200, unsynced -> 404)
+        let (st, body, _) = send_get(&app, "/v1/address-history/t1WatchedAddress123").await;
+        assert_eq!(st, StatusCode::OK);
+        let hist: AddrWatchSummary = serde_json::from_str(&body).unwrap();
+        assert_eq!(hist.current_balance_zat, 7 * ZAT);
+        assert_eq!(hist.matches_node, Some(true));
+
+        let (st, _, _) = send_get(&app, "/v1/address-history/t1NotSynced").await;
+        assert_eq!(st, StatusCode::NOT_FOUND);
+
+        // 14. GET /v1/prices returns 404 when no spot or daily prices are cached
+        let (st, body, _) = send_get(&app, "/v1/prices").await;
+        assert_eq!(st, StatusCode::NOT_FOUND);
+        assert!(body.contains(NO_CACHED_PRICES_MSG));
+
+        // 15..22. ALL hybrid ZEC/USD endpoints return 404 with clear message when prices empty
+        for ep in [
+            "/v1/pool-cost-basis",
+            "/v1/realized",
+            "/v1/valuation",
+            "/v1/pnl",
+            "/v1/pool-pnl",
+            "/v1/founders-valuation",
+            "/v1/adoption",
+            "/v1/dca?start=2026-11-06&amount=100&freq=daily",
+        ] {
+            let (st, body, _) = send_get(&app, ep).await;
+            assert_eq!(st, StatusCode::NOT_FOUND, "expected 404 for {ep}");
+            assert!(
+                body.contains(NO_CACHED_PRICES_MSG),
+                "missing clear no-price message on {ep}: {body}"
+            );
+        }
+
+        // JSON-RPC matching hybrid methods return -32004 with clear message when prices empty
+        let hybrid_rpc_batch = json!([
+            {"jsonrpc":"2.0","method":"zecmetrics.poolCostBasis","id":1},
+            {"jsonrpc":"2.0","method":"zecmetrics.realized","id":2},
+            {"jsonrpc":"2.0","method":"zecmetrics.valuation","id":3},
+            {"jsonrpc":"2.0","method":"zecmetrics.pnl","id":4},
+            {"jsonrpc":"2.0","method":"zecmetrics.poolPnl","id":5},
+            {"jsonrpc":"2.0","method":"zecmetrics.foundersValuation","id":6},
+            {"jsonrpc":"2.0","method":"zecmetrics.adoption","id":7},
+            {"jsonrpc":"2.0","method":"zecmetrics.dca","params":{"start":"2026-11-06","amount":100,"freq":"daily"},"id":8}
+        ]);
+        let (st, body) = send_post(&app, "/rpc", &hybrid_rpc_batch.to_string()).await;
+        assert_eq!(st, StatusCode::OK);
+        let resps: Vec<Value> = serde_json::from_str(&body).unwrap();
+        assert_eq!(resps.len(), 8);
+        for r in &resps {
+            assert_eq!(r["error"]["code"], RPC_NOT_FOUND);
+            assert!(
+                r["error"]["data"]
+                    .as_str()
+                    .unwrap_or("")
+                    .contains(NO_CACHED_PRICES_MSG)
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn rest_and_jsonrpc_hybrid_endpoints_with_prices_and_disclosure() {
+        use crate::prices::MockPriceProvider;
+
+        let (_app, state, h1, _h3) = build_seeded_app().await;
+        seed_extended_analytics(&state, h1).await;
+
+        let provider = Arc::new(MockPriceProvider::from_daily(
+            "coinmetrics",
+            vec![
+                DailyPrice {
+                    date: "2026-11-06".to_string(),
+                    zec_usd: 50.0,
+                    source: "coinmetrics".to_string(),
+                },
+                DailyPrice {
+                    date: "2026-11-07".to_string(),
+                    zec_usd: 60.0,
+                    source: "coinmetrics".to_string(),
+                },
+            ],
+        ));
+        provider.set_spot(SpotPrice {
+            timestamp: "2026-11-07T12:00:00Z".to_string(),
+            zec_usd: 65.0,
+            source: "coinmetrics".to_string(),
+        });
+
+        let state = state.with_price_provider(provider.clone());
+        assert!(state.price_provider.is_some());
+        let written = indexer::sync_prices(provider.as_ref(), &state.store, None, None)
+            .await
+            .unwrap();
+        assert_eq!(written, 2);
+
+        let app = router(state.clone());
+
+        // GET /v1/prices returns disclosure + spot + daily
+        let (st, body, _) = send_get(&app, "/v1/prices?from=2026-11-07").await;
+        assert_eq!(st, StatusCode::OK);
+        let prices_resp: PricesResponse = serde_json::from_str(&body).unwrap();
+        assert!(prices_resp.disclosure.requires_external_price);
+        assert_eq!(prices_resp.disclosure.price_source, "coinmetrics");
+        assert_eq!(prices_resp.spot.unwrap().zec_usd, 65.0);
+        assert_eq!(prices_resp.daily.len(), 1);
+        assert_eq!(prices_resp.daily[0].zec_usd, 60.0);
+
+        // GET /v1/tx-values now populates usd_distribution with PriceDisclosure
+        let (st, body, _) = send_get(&app, "/v1/tx-values?class=all").await;
+        assert_eq!(st, StatusCode::OK);
+        let txv: TxValuesResponse = serde_json::from_str(&body).unwrap();
+        let usd = txv.usd_distribution.expect("expected USD rebinning");
+        assert!(usd.disclosure.requires_external_price);
+        assert_eq!(usd.disclosure.price_source, "coinmetrics");
+        assert_eq!(usd.total_tx, 2);
+        assert!(usd.total_usd > 0.0);
+
+        // Every hybrid REST endpoint succeeds with PriceDisclosure
+        let hybrid_endpoints = [
+            "/v1/pool-cost-basis",
+            "/v1/realized",
+            "/v1/valuation",
+            "/v1/pnl",
+            "/v1/pool-pnl",
+            "/v1/founders-valuation",
+            "/v1/adoption",
+            "/v1/dca?start=2026-11-06&amount=250&freq=daily",
+        ];
+        for ep in hybrid_endpoints {
+            let (st, body, _) = send_get(&app, ep).await;
+            assert_eq!(st, StatusCode::OK, "hybrid endpoint {ep} failed: {body}");
+            let v: Value = serde_json::from_str(&body).unwrap();
+            assert_eq!(
+                v["disclosure"]["requires_external_price"], true,
+                "missing requires_external_price disclosure on {ep}"
+            );
+            assert_eq!(
+                v["disclosure"]["price_source"], "coinmetrics",
+                "wrong price_source disclosure on {ep}"
+            );
+        }
+
+        // Verify /v1/pnl used cached spot price ($65.0) and carries partial-history warning
+        let (st, body, _) = send_get(&app, "/v1/pnl").await;
+        assert_eq!(st, StatusCode::OK);
+        let pnl: TransparentPnlReport = serde_json::from_str(&body).unwrap();
+        assert_eq!(pnl.price_now, 65.0);
+        assert_eq!(pnl.utxo_count, 2);
+        assert!(pnl.disclosure.note.contains("WARNING: partial local history"));
+
+        // Verify /v1/dca validation rejects invalid freq
+        let (st, _, _) = send_get(&app, "/v1/dca?freq=hourly").await;
+        assert_eq!(st, StatusCode::BAD_REQUEST);
+
+        // Verify ALL 22 new JSON-RPC 2.0 methods succeed in a single batch
+        let batch = json!([
+            {"jsonrpc":"2.0","method":"zecmetrics.catalog","id":1},
+            {"jsonrpc":"2.0","method":"zecmetrics.blockPace","id":2},
+            {"jsonrpc":"2.0","method":"zecmetrics.activity","params":{"window":"monthly"},"id":3},
+            {"jsonrpc":"2.0","method":"zecmetrics.txValues","params":{"class":"all"},"id":4},
+            {"jsonrpc":"2.0","method":"zecmetrics.utxoSurvival","params":{"latest":true},"id":5},
+            {"jsonrpc":"2.0","method":"zecmetrics.utxoDepth","id":6},
+            {"jsonrpc":"2.0","method":"zecmetrics.largestWallets","params":{"limit":10},"id":7},
+            {"jsonrpc":"2.0","method":"zecmetrics.orchardForensics","id":8},
+            {"jsonrpc":"2.0","method":"zecmetrics.amountSuggest","params":{"amount":10.0,"dir":"shield"},"id":9},
+            {"jsonrpc":"2.0","method":"zecmetrics.privacySuggestions","id":10},
+            {"jsonrpc":"2.0","method":"zecmetrics.wallOfShame","params":{"limit":5},"id":11},
+            {"jsonrpc":"2.0","method":"zecmetrics.news","params":{"theme":"shielded","limit":5},"id":12},
+            {"jsonrpc":"2.0","method":"zecmetrics.addressHistory","params":{"address":"t1WatchedAddress123"},"id":13},
+            {"jsonrpc":"2.0","method":"zecmetrics.prices","id":14},
+            {"jsonrpc":"2.0","method":"zecmetrics.poolCostBasis","id":15},
+            {"jsonrpc":"2.0","method":"zecmetrics.realized","id":16},
+            {"jsonrpc":"2.0","method":"zecmetrics.valuation","id":17},
+            {"jsonrpc":"2.0","method":"zecmetrics.pnl","id":18},
+            {"jsonrpc":"2.0","method":"zecmetrics.poolPnl","id":19},
+            {"jsonrpc":"2.0","method":"zecmetrics.foundersValuation","id":20},
+            {"jsonrpc":"2.0","method":"zecmetrics.adoption","id":21},
+            {"jsonrpc":"2.0","method":"zecmetrics.dca","params":{"start":"2026-11-06","amount":100,"freq":"daily"},"id":22}
+        ]);
+        let (st, body) = send_post(&app, "/rpc", &batch.to_string()).await;
+        assert_eq!(st, StatusCode::OK);
+        let responses: Vec<Value> = serde_json::from_str(&body).unwrap();
+        assert_eq!(responses.len(), 22);
+        for (idx, resp) in responses.iter().enumerate() {
+            assert_eq!(resp["jsonrpc"], "2.0");
+            assert_eq!(resp["id"], idx + 1);
+            assert!(
+                resp["error"].is_null(),
+                "new RPC method id {} returned error: {:?}",
+                idx + 1,
+                resp["error"]
+            );
+            assert!(!resp["result"].is_null());
+        }
+
+        // Verify hybrid RPC methods (ids 15..=22) carry PriceDisclosure
+        for resp in &responses[14..22] {
+            assert_eq!(resp["result"]["disclosure"]["requires_external_price"], true);
+            assert_eq!(resp["result"]["disclosure"]["price_source"], "coinmetrics");
+        }
+
+        // Positional addressHistory and unsynced address -> -32004
+        let (st, body) = send_post(
+            &app,
+            "/rpc",
+            r#"{"jsonrpc":"2.0","method":"zecmetrics.addressHistory","params":["t1WatchedAddress123"],"id":100}"#,
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+        let v: Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(v["result"]["current_balance_zat"], 7 * ZAT);
+
+        let (st, body) = send_post(
+            &app,
+            "/rpc",
+            r#"{"jsonrpc":"2.0","method":"zecmetrics.addressHistory","params":{"address":"t1Missing"},"id":101}"#,
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+        let v: Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(v["error"]["code"], RPC_NOT_FOUND);
+    }
+
+    #[tokio::test]
+    async fn server_rejects_inverted_dates_sanitizes_internal_errors_and_resolves_spot_safely() {
+        let (app, state, _h1, _h3) = build_seeded_app().await;
+
+        // 1. Inverted date range -> 400 Bad Request on REST, -32602 on JSON-RPC
+        let (st, body, _) =
+            send_get(&app, "/v1/daily-stats?from=2026-11-10&to=2026-11-01").await;
+        assert_eq!(st, StatusCode::BAD_REQUEST);
+        assert!(body.contains("invalid date range"));
+
+        let (st, body) = send_post(
+            &app,
+            "/rpc",
+            r#"{"jsonrpc":"2.0","method":"zecmetrics.dailyStats","params":{"from":"2026-11-10","to":"2026-11-01"},"id":1}"#,
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+        let v: Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(v["error"]["code"], RPC_INVALID_PARAMS);
+
+        // Inverted date range on /v1/verify -> 400 Bad Request
+        let (st, body) = send_post(
+            &app,
+            "/v1/verify",
+            r#"{"from_date":"2026-11-10","to_date":"2026-11-01"}"#,
+        )
+        .await;
+        assert_eq!(st, StatusCode::BAD_REQUEST);
+        assert!(body.contains("invalid date range"));
+
+        // 2. Unified spot resolution: ignores spot from mismatched source or stale date
+        let mut prices = std::collections::BTreeMap::new();
+        prices.insert("2026-11-06".to_string(), 50.0);
+        prices.insert("2026-11-07".to_string(), 60.0);
+
+        // Mismatched source -> falls back to daily close (60.0, "coinmetrics")
+        state
+            .store
+            .save_spot_price(&SpotPrice {
+                timestamp: "2026-11-08T00:00:00Z".into(),
+                zec_usd: 99.0,
+                source: "kraken".into(),
+            })
+            .unwrap();
+        let resolved =
+            resolve_spot_or_latest_close(&state.store, &prices, "coinmetrics").unwrap();
+        assert_eq!(resolved, Some((60.0, "coinmetrics".to_string())));
+
+        // Stale spot from same source -> falls back to newer daily close
+        state
+            .store
+            .save_spot_price(&SpotPrice {
+                timestamp: "2026-11-05T12:00:00Z".into(),
+                zec_usd: 45.0,
+                source: "coinmetrics".into(),
+            })
+            .unwrap();
+        let resolved =
+            resolve_spot_or_latest_close(&state.store, &prices, "coinmetrics").unwrap();
+        assert_eq!(resolved, Some((60.0, "coinmetrics".to_string())));
+
+        // Fresh spot from same source -> uses spot
+        state
+            .store
+            .save_spot_price(&SpotPrice {
+                timestamp: "2026-11-07T18:00:00Z".into(),
+                zec_usd: 64.5,
+                source: "coinmetrics".into(),
+            })
+            .unwrap();
+        let resolved =
+            resolve_spot_or_latest_close(&state.store, &prices, "coinmetrics").unwrap();
+        assert_eq!(resolved, Some((64.5, "coinmetrics".to_string())));
+
+        // 3. ApiError::Internal never leaks internal error string in HTTP body
+        let resp = ApiError::Internal(anyhow!("/secret/sqlite/path: disk error")).into_response();
+        assert_eq!(resp.status(), StatusCode::INTERNAL_SERVER_ERROR);
+        let bytes = axum::body::to_bytes(resp.into_body(), MAX_BODY_BYTES)
+            .await
+            .unwrap();
+        let text = String::from_utf8(bytes.to_vec()).unwrap();
+        assert!(!text.contains("/secret/sqlite/path"));
+        assert!(text.contains("internal server error"));
     }
 }

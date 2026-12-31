@@ -26,15 +26,19 @@ use zecstats_core::consensus::{
 };
 use zecstats_core::extract;
 use zecstats_core::indexer::{self, SyncOptions};
-use zecstats_core::metrics;
+use zecstats_core::metrics::{self, METRIC_CATALOG};
 use zecstats_core::model::{
     ActionBundle, AddressBalance, BlockV2, BlockchainInfo, ChainSupply, LockboxDeposit, NodeInfo,
     PoolBalances, PqVin, PqVout, RawTransaction, ScriptPubKey, TxInBlock, TxVin, TxVout,
     V7Coinbase, ValuePoolDelta, ValuePoolEntry,
 };
+use zecstats_core::prices::{DailyPrice, MockPriceProvider, SpotPrice};
 use zecstats_core::rpc::MockRpc;
 use zecstats_core::server::{self, AppState, HealthResponse};
-use zecstats_core::store::{CURSOR_ADDRESSES, Store, StoreStatus};
+use zecstats_core::store::{
+    CURSOR_ADDRESSES, CURSOR_DEPTH, CURSOR_SURVIVAL, Store, StoreStatus,
+};
+use zecstats_core::valuation::{self, CostBasisInput};
 use zecstats_core::verify::{
     self, CheckStatus, SelfAuditReport, VerificationReport, VerifyMode, VerifyOptions,
 };
@@ -55,6 +59,7 @@ struct SeededChain {
     day1: String,
     day2: String,
     day3: String,
+    watched_addr: String,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -231,6 +236,29 @@ async fn build_and_sync_nu7_nu8_chain() -> SeededChain {
     store
         .set_cursor(CURSOR_ADDRESSES, h0 - 1)
         .expect("seed address cursor before h0");
+    store
+        .set_cursor(CURSOR_SURVIVAL, h0 - 1)
+        .expect("seed survival cursor before h0");
+    store
+        .set_cursor(CURSOR_DEPTH, h0 - 1)
+        .expect("seed depth cursor before h0");
+
+    rpc.insert_raw_tx(RawTransaction {
+        blockhash: Some("0000seed_whale".into()),
+        height: Some(1),
+        blocktime: Some(ts0 - 86_400 * 30),
+        time: Some(ts0 - 86_400 * 30),
+        tx: TxInBlock {
+            txid: "seed_whale_tx".into(),
+            vout: vec![TxVout {
+                n: Some(0),
+                value: zat_to_zec(whale_val),
+                value_zat: Some(whale_val),
+                script_pub_key: Some(spk_p2pkh("t1WhaleSeedAddr0000000000000000001")),
+            }],
+            ..Default::default()
+        },
+    });
 
     rpc.insert_raw_tx(RawTransaction {
         blockhash: Some("0000seed_single".into()),
@@ -749,6 +777,16 @@ async fn build_and_sync_nu7_nu8_chain() -> SeededChain {
             }),
         });
 
+    let watched_addr = "t1MinerNu7Legacy000000000000000001".to_string();
+    rpc.insert_address_txids(watched_addr.clone(), vec![format!("cb_{h0}")])
+        .insert_address_balance(
+            watched_addr.clone(),
+            AddressBalance {
+                balance: miner_pay0,
+                received: miner_pay0,
+            },
+        );
+
     // Populate all 48 mainnet Founders' Reward addresses totaling 2,100,000 ZEC.
     let per_addr = FOUNDERS_TOTAL_ISSUED_ZAT / 48;
     let rem = FOUNDERS_TOTAL_ISSUED_ZAT - per_addr * 48;
@@ -778,6 +816,7 @@ async fn build_and_sync_nu7_nu8_chain() -> SeededChain {
         include_utxo: true,
         include_activity: true,
         include_founders: true,
+        ..SyncOptions::default()
     };
     let report = indexer::sync_all(rpc.as_ref(), &store, &sync_opts)
         .await
@@ -786,8 +825,11 @@ async fn build_and_sync_nu7_nu8_chain() -> SeededChain {
     assert_eq!(report.blocks_synced, 4);
     assert_eq!(report.days_aggregated, 3);
     assert_eq!(report.fees_synced_blocks, 4);
-    assert_eq!(report.addresses_synced_blocks, 4);
-    assert_eq!(report.utxo_synced_blocks, 4);
+    // Irreversible forward-only pipelines (addresses, UTXO) are clamped to
+    // `tip - UTXO_REORG_SAFETY` by `sync_all`; because `h0 > h3 - 100`,
+    // `sync_all` intentionally skips them and we invoke them explicitly below.
+    assert_eq!(report.addresses_synced_blocks, 0);
+    assert_eq!(report.utxo_synced_blocks, 0);
     assert_eq!(report.activity_synced_blocks, 4);
     assert_eq!(report.founders_updated, 48);
     assert!(
@@ -795,6 +837,16 @@ async fn build_and_sync_nu7_nu8_chain() -> SeededChain {
         "unexpected sync warnings: {:?}",
         report.warnings
     );
+
+    let addrs_synced = indexer::sync_addresses(rpc.as_ref(), &store, h3, 8)
+        .await
+        .expect("sync_addresses succeeds");
+    assert_eq!(addrs_synced, 4);
+
+    let utxo_synced = indexer::sync_utxo(rpc.as_ref(), &store, h3, 8)
+        .await
+        .expect("sync_utxo succeeds");
+    assert_eq!(utxo_synced, 4);
 
     SeededChain {
         _tmp_dir: tmp_dir,
@@ -806,7 +858,88 @@ async fn build_and_sync_nu7_nu8_chain() -> SeededChain {
         day1: "2026-12-16".to_string(),
         day2: "2026-12-17".to_string(),
         day3: "2026-12-18".to_string(),
+        watched_addr,
     }
+}
+
+/// Populate all extended sync pipelines (prices, UTXO survival, UTXO depth,
+/// tx-values, largest wallets, derived analytics, and watched address history)
+/// on a seeded NU7/NU8 chain.
+async fn sync_extended_pipelines(chain: &SeededChain) {
+    let mock_prices = MockPriceProvider::from_daily(
+        "coinmetrics",
+        vec![
+            DailyPrice {
+                date: chain.day1.clone(),
+                zec_usd: 42.50,
+                source: "coinmetrics".into(),
+            },
+            DailyPrice {
+                date: chain.day2.clone(),
+                zec_usd: 45.00,
+                source: "coinmetrics".into(),
+            },
+            DailyPrice {
+                date: chain.day3.clone(),
+                zec_usd: 48.00,
+                source: "coinmetrics".into(),
+            },
+        ],
+    );
+    mock_prices.set_spot(SpotPrice {
+        timestamp: "2026-12-18T12:00:00Z".into(),
+        zec_usd: 48.00,
+        source: "coinmetrics".into(),
+    });
+
+    let prices_written = indexer::sync_prices(&mock_prices, &chain.store, None, None)
+        .await
+        .expect("sync_prices succeeds");
+    assert_eq!(prices_written, 3);
+
+    let survival_blocks =
+        indexer::sync_utxo_survival(chain.rpc.as_ref(), &chain.store, chain.h_end, 8)
+            .await
+            .expect("sync_utxo_survival succeeds");
+    assert_eq!(survival_blocks, 4);
+
+    let depth_blocks = indexer::sync_utxo_depth(chain.rpc.as_ref(), &chain.store, chain.h_end, 8)
+        .await
+        .expect("sync_utxo_depth succeeds");
+    assert_eq!(depth_blocks, 4);
+
+    let tx_val_blocks = indexer::sync_tx_values(
+        chain.rpc.as_ref(),
+        &chain.store,
+        chain.h_start,
+        chain.h_end,
+        8,
+    )
+    .await
+    .expect("sync_tx_values succeeds");
+    assert_eq!(tx_val_blocks, 4);
+
+    let wallets_updated = indexer::sync_largest_wallets(chain.rpc.as_ref(), &chain.store)
+        .await
+        .expect("sync_largest_wallets succeeds");
+    assert!(wallets_updated > 0);
+
+    let (pnl_cohorts, amount_usage, _shame_count, _news_count) =
+        indexer::sync_derived_analytics(&chain.store).expect("sync_derived_analytics succeeds");
+    assert!(pnl_cohorts > 0);
+    assert!(amount_usage > 0);
+
+    let watched = indexer::sync_address_history(
+        chain.rpc.as_ref(),
+        &chain.store,
+        std::slice::from_ref(&chain.watched_addr),
+        Some(chain.h_end),
+    )
+    .await
+    .expect("sync_address_history succeeds");
+    assert_eq!(watched.len(), 1);
+    assert_eq!(watched[0].address, chain.watched_addr);
+    assert_eq!(watched[0].matches_node, Some(true));
 }
 
 async fn get_text(app: &Router, uri: &str) -> (StatusCode, String) {
@@ -854,6 +987,7 @@ async fn post_json(app: &Router, uri: &str, payload: &Value) -> (StatusCode, Val
 #[tokio::test]
 async fn full_pipeline_sync_audit_metrics_and_http_jsonrpc() {
     let chain = build_and_sync_nu7_nu8_chain().await;
+    sync_extended_pipelines(&chain).await;
 
     // 1. Local invariant self-audit must pass ALL 16 checks with 0 failures!
     let audit = verify::audit_local(Some(chain.rpc.as_ref()), Some(&chain.store))
@@ -897,7 +1031,7 @@ async fn full_pipeline_sync_audit_metrics_and_http_jsonrpc() {
     );
     assert_eq!(csv_lines.len(), 4); // header + 3 UTC days
 
-    // Exercise all 18 JSON REST endpoints and check exact parity with JSON-RPC 2.0.
+    // Exercise ALL 39 JSON REST endpoints and check exact parity with JSON-RPC 2.0.
     let block_height = chain.h_start as u64;
     let pairs: Vec<(String, &str, Option<Value>)> = vec![
         ("/v1/status".into(), "zecmetrics.status", None),
@@ -928,6 +1062,80 @@ async fn full_pipeline_sync_audit_metrics_and_http_jsonrpc() {
             None,
         ),
         ("/v1/metrics".into(), "zecmetrics.metrics", None),
+        ("/v1/catalog".into(), "zecmetrics.catalog", None),
+        ("/v1/block-pace".into(), "zecmetrics.blockPace", None),
+        (
+            "/v1/activity?window=daily".into(),
+            "zecmetrics.activity",
+            Some(json!({ "window": "daily" })),
+        ),
+        (
+            "/v1/tx-values?class=all".into(),
+            "zecmetrics.txValues",
+            Some(json!({ "class": "all" })),
+        ),
+        (
+            "/v1/utxo-survival?latest=1".into(),
+            "zecmetrics.utxoSurvival",
+            Some(json!({ "latest": true })),
+        ),
+        ("/v1/utxo-depth".into(), "zecmetrics.utxoDepth", None),
+        (
+            "/v1/largest-wallets?limit=20".into(),
+            "zecmetrics.largestWallets",
+            Some(json!({ "limit": 20 })),
+        ),
+        (
+            "/v1/orchard-forensics".into(),
+            "zecmetrics.orchardForensics",
+            None,
+        ),
+        (
+            "/v1/amount-suggest?amount=10&dir=shield".into(),
+            "zecmetrics.amountSuggest",
+            Some(json!({ "amount": 10.0, "dir": "shield" })),
+        ),
+        (
+            "/v1/privacy-suggestions".into(),
+            "zecmetrics.privacySuggestions",
+            None,
+        ),
+        (
+            "/v1/wall-of-shame?limit=20".into(),
+            "zecmetrics.wallOfShame",
+            Some(json!({ "limit": 20 })),
+        ),
+        (
+            "/v1/news?limit=20".into(),
+            "zecmetrics.news",
+            Some(json!({ "limit": 20 })),
+        ),
+        (
+            format!("/v1/address-history/{}", chain.watched_addr),
+            "zecmetrics.addressHistory",
+            Some(json!({ "address": chain.watched_addr })),
+        ),
+        ("/v1/prices".into(), "zecmetrics.prices", None),
+        (
+            "/v1/pool-cost-basis".into(),
+            "zecmetrics.poolCostBasis",
+            None,
+        ),
+        ("/v1/realized".into(), "zecmetrics.realized", None),
+        ("/v1/valuation".into(), "zecmetrics.valuation", None),
+        ("/v1/pnl".into(), "zecmetrics.pnl", None),
+        ("/v1/pool-pnl".into(), "zecmetrics.poolPnl", None),
+        (
+            "/v1/founders-valuation".into(),
+            "zecmetrics.foundersValuation",
+            None,
+        ),
+        ("/v1/adoption".into(), "zecmetrics.adoption", None),
+        (
+            "/v1/dca?start=2026-12-16&amount=100&freq=daily".into(),
+            "zecmetrics.dca",
+            Some(json!({ "start": "2026-12-16", "amount": 100.0, "freq": "daily" })),
+        ),
         ("/v1/audit".into(), "zecmetrics.audit", None),
     ];
 
@@ -1013,14 +1221,88 @@ async fn full_pipeline_sync_audit_metrics_and_http_jsonrpc() {
         rest_results["zecmetrics.metrics"].as_array().unwrap().len(),
         25
     );
+    assert_eq!(
+        rest_results["zecmetrics.catalog"].as_array().unwrap().len(),
+        METRIC_CATALOG.len()
+    );
+    assert!(
+        !rest_results["zecmetrics.utxoSurvival"]
+            .as_array()
+            .unwrap()
+            .is_empty()
+    );
+    assert!(
+        !rest_results["zecmetrics.utxoDepth"]
+            .as_array()
+            .unwrap()
+            .is_empty()
+    );
+    assert!(
+        !rest_results["zecmetrics.largestWallets"]["wallets"]
+            .as_array()
+            .unwrap()
+            .is_empty()
+    );
+    assert_eq!(
+        rest_results["zecmetrics.addressHistory"]["address"],
+        chain.watched_addr
+    );
+    assert_eq!(
+        rest_results["zecmetrics.addressHistory"]["matches_node"],
+        true
+    );
+    assert_eq!(
+        rest_results["zecmetrics.prices"]["disclosure"]["requires_external_price"],
+        true
+    );
+    assert_eq!(
+        rest_results["zecmetrics.prices"]["disclosure"]["price_source"],
+        "coinmetrics"
+    );
+    assert_eq!(
+        rest_results["zecmetrics.prices"]["daily"]
+            .as_array()
+            .unwrap()
+            .len(),
+        3
+    );
+    assert_eq!(
+        rest_results["zecmetrics.txValues"]["usd_distribution"]["disclosure"]
+            ["requires_external_price"],
+        true
+    );
 
-    // 4. Batch JSON-RPC 2.0 request (including positional params for block)
+    // Every hybrid on-chain + ZEC/USD valuation/P&L/adoption/DCA endpoint MUST
+    // embed explicit PriceDisclosure with `requires_external_price == true`.
+    for hybrid_method in [
+        "zecmetrics.poolCostBasis",
+        "zecmetrics.realized",
+        "zecmetrics.valuation",
+        "zecmetrics.pnl",
+        "zecmetrics.poolPnl",
+        "zecmetrics.foundersValuation",
+        "zecmetrics.adoption",
+        "zecmetrics.dca",
+    ] {
+        assert_eq!(
+            rest_results[hybrid_method]["disclosure"]["requires_external_price"],
+            true,
+            "{hybrid_method} missing explicit disclosure.requires_external_price == true"
+        );
+        assert_eq!(
+            rest_results[hybrid_method]["disclosure"]["price_source"],
+            "coinmetrics",
+            "{hybrid_method} unexpected disclosure.price_source"
+        );
+    }
+
+    // 4. Batch JSON-RPC 2.0 request (including positional params for block & addressHistory)
     let batch_req = json!([
         { "jsonrpc": "2.0", "id": 1, "method": "zecmetrics.status" },
         { "jsonrpc": "2.0", "id": 2, "method": "zecmetrics.block", "params": [block_height] },
         { "jsonrpc": "2.0", "id": 3, "method": "zecmetrics.nsm" },
-        { "jsonrpc": "2.0", "id": 4, "method": "zecmetrics.ironwood" },
-        { "jsonrpc": "2.0", "id": 5, "method": "zecmetrics.audit" }
+        { "jsonrpc": "2.0", "id": 4, "method": "zecmetrics.valuation" },
+        { "jsonrpc": "2.0", "id": 5, "method": "zecmetrics.addressHistory", "params": [chain.watched_addr] }
     ]);
     let (batch_st, batch_val) = post_json(&app, "/rpc", &batch_req).await;
     assert_eq!(batch_st, StatusCode::OK);
@@ -1029,8 +1311,11 @@ async fn full_pipeline_sync_audit_metrics_and_http_jsonrpc() {
     assert_eq!(batch_arr[0]["result"], rest_results["zecmetrics.status"]);
     assert_eq!(batch_arr[1]["result"], rest_results["zecmetrics.block"]);
     assert_eq!(batch_arr[2]["result"], rest_results["zecmetrics.nsm"]);
-    assert_eq!(batch_arr[3]["result"], rest_results["zecmetrics.ironwood"]);
-    assert_eq!(batch_arr[4]["result"], rest_results["zecmetrics.audit"]);
+    assert_eq!(batch_arr[3]["result"], rest_results["zecmetrics.valuation"]);
+    assert_eq!(
+        batch_arr[4]["result"],
+        rest_results["zecmetrics.addressHistory"]
+    );
 }
 
 // ---------------------------------------------------------------------------
@@ -1429,12 +1714,163 @@ fn build_mock_zecstats_remote(state: MockZecstatsState) -> Router {
                 Json(Value::Array(items))
             }),
         )
+        .route(
+            "/api/utxo-survival",
+            get(
+                |State(st): State<MockZecstatsState>,
+                 Query(q): Query<HashMap<String, String>>| async move {
+                    let latest = matches!(
+                        q.get("latest").map(String::as_str),
+                        Some("1") | Some("true")
+                    );
+                    let rows = st.store.get_utxo_survival(latest).unwrap();
+                    Json(serde_json::to_value(rows).unwrap())
+                },
+            ),
+        )
+        .route(
+            "/api/utxo-depth",
+            get(|State(st): State<MockZecstatsState>| async move {
+                let rows = st.store.get_utxo_depth(None, None).unwrap();
+                Json(serde_json::to_value(rows).unwrap())
+            }),
+        )
+        .route(
+            "/api/tx-values",
+            get(
+                |State(st): State<MockZecstatsState>,
+                 Query(q): Query<HashMap<String, String>>| async move {
+                    let class = q
+                        .get("class")
+                        .map(String::as_str)
+                        .unwrap_or("transparent");
+                    let rows = st
+                        .store
+                        .get_tx_value_daily(Some(class), None, None)
+                        .unwrap();
+                    let days: Vec<Value> = rows
+                        .into_iter()
+                        .map(|r| {
+                            json!({
+                                "date": r.date,
+                                "count": r.tx_count,
+                                "total_zat": r.total_zat,
+                                "min_zat": r.min_zat,
+                                "p10_zat": r.p10_zat,
+                                "p25_zat": r.p25_zat,
+                                "p50_zat": r.p50_zat,
+                                "p75_zat": r.p75_zat,
+                                "p90_zat": r.p90_zat,
+                                "p95_zat": r.p95_zat,
+                                "p99_zat": r.p99_zat,
+                                "p999_zat": r.p999_zat,
+                                "max_zat": r.max_zat,
+                                "top_value_zat": r.top_value_zat,
+                                "top_value_count": r.top_value_count,
+                            })
+                        })
+                        .collect();
+                    Json(json!({ "days": days }))
+                },
+            ),
+        )
+        .route(
+            "/api/activity",
+            get(|State(st): State<MockZecstatsState>| async move {
+                let rep = st.store.load_activity_report("daily").unwrap();
+                Json(serde_json::to_value(rep).unwrap())
+            }),
+        )
+        .route(
+            "/api/largest-wallets",
+            get(|State(st): State<MockZecstatsState>| async move {
+                let rep = st.store.load_largest_wallets(50).unwrap();
+                let top20_zat: i64 = rep
+                    .wallets
+                    .iter()
+                    .take(20)
+                    .map(|w| w.balance_zat)
+                    .sum();
+                let current_transparent_zat = st
+                    .store
+                    .latest_block()
+                    .unwrap()
+                    .and_then(|b| b.end_pools)
+                    .map(|p| p.transparent_zat)
+                    .unwrap_or(top20_zat);
+                Json(json!({
+                    "current_transparent_zat": current_transparent_zat,
+                    "top20_zat": top20_zat,
+                    "wallets": rep.wallets,
+                }))
+            }),
+        )
+        .route(
+            "/api/inflation",
+            get(|State(st): State<MockZecstatsState>| async move {
+                let rep = st.store.load_orchard_forensics().unwrap();
+                Json(serde_json::to_value(rep).unwrap())
+            }),
+        )
+        .route(
+            "/privacy-suggestions.json",
+            get(|State(st): State<MockZecstatsState>| async move {
+                let rep = st.store.load_privacy_suggestions(100).unwrap();
+                Json(serde_json::to_value(rep).unwrap())
+            }),
+        )
+        .route(
+            "/api/realized",
+            get(|State(st): State<MockZecstatsState>| async move {
+                let (prices, source) = st.store.get_daily_price_map().unwrap();
+                let daily = st.store.get_daily_stats(None, None).unwrap();
+                let inputs: Vec<CostBasisInput> = daily.iter().map(CostBasisInput::from).collect();
+                let series = valuation::cost_basis_series(&inputs, &prices);
+                let rep = valuation::build_realized_report(&series, &source);
+                Json(serde_json::to_value(rep).unwrap())
+            }),
+        )
+        .route(
+            "/api/valuation",
+            get(|State(st): State<MockZecstatsState>| async move {
+                let (prices, source) = st.store.get_daily_price_map().unwrap();
+                let daily = st.store.get_daily_stats(None, None).unwrap();
+                let inputs: Vec<CostBasisInput> = daily.iter().map(CostBasisInput::from).collect();
+                let series = valuation::cost_basis_series(&inputs, &prices);
+                let rep = valuation::build_valuation_report(&series, &source);
+                Json(serde_json::to_value(rep).unwrap())
+            }),
+        )
+        .route(
+            "/api/pnl",
+            get(|State(st): State<MockZecstatsState>| async move {
+                let (prices, source) = st.store.get_daily_price_map().unwrap();
+                let spot = st.store.get_spot_price().unwrap().unwrap().zec_usd;
+                let cohorts = st.store.get_utxo_pnl_cohorts().unwrap();
+                let rep = valuation::build_transparent_pnl(&cohorts, &prices, spot, &source)
+                    .expect("transparent pnl available");
+                Json(serde_json::to_value(rep).unwrap())
+            }),
+        )
+        .route(
+            "/api/pool-pnl",
+            get(|State(st): State<MockZecstatsState>| async move {
+                let (prices, source) = st.store.get_daily_price_map().unwrap();
+                let spot = st.store.get_spot_price().unwrap().unwrap().zec_usd;
+                let daily = st.store.get_daily_stats(None, None).unwrap();
+                let cohorts = st.store.get_utxo_pnl_cohorts().unwrap();
+                let rep = valuation::build_pool_pnl(&daily, &cohorts, &prices, spot, &source)
+                    .expect("pool pnl available");
+                Json(serde_json::to_value(rep).unwrap())
+            }),
+        )
         .with_state(state)
 }
 
 #[tokio::test]
 async fn end_to_end_remote_verify_pass_and_tamper_detection() {
     let chain = build_and_sync_nu7_nu8_chain().await;
+    sync_extended_pipelines(&chain).await;
     let tamper = Arc::new(AtomicBool::new(false));
 
     let remote_app = build_mock_zecstats_remote(MockZecstatsState {
@@ -1453,7 +1889,8 @@ async fn end_to_end_remote_verify_pass_and_tamper_detection() {
         let _ = axum::serve(listener, remote_app).await;
     });
 
-    // 1. Direct `verify::verify_remote` against clean remote server -> ALL 15 endpoints PASS!
+    // 1. Direct `verify::verify_remote` against clean remote server -> ALL 26 endpoints
+    //    (15 core + 11 extended pure-node & hybrid USD) succeed with 0 failures!
     let opts = VerifyOptions {
         base_url: base_url.clone(),
         mode: VerifyMode::Full,
@@ -1465,10 +1902,28 @@ async fn end_to_end_remote_verify_pass_and_tamper_detection() {
         .expect("verify_remote clean run");
     assert!(clean_report.ok, "clean verify failed: {clean_report:#?}");
     assert_eq!(clean_report.failed_endpoints, 0);
-    // 13 pass; /api/ironwood-sources and /api/ironwood-tx-sizes skip cleanly when
-    // the local cache starts after IRONWOOD_HEIGHT (preventing partial-window false failures).
-    assert_eq!(clean_report.skipped_endpoints, 2);
-    assert_eq!(clean_report.passed_endpoints, 13);
+    assert_eq!(clean_report.endpoints.len(), 26);
+    // 20 pass (13 core + 7 extended); 6 skip cleanly on partial post-NU5/post-Ironwood
+    // windows (/api/ironwood-sources, /api/ironwood-tx-sizes, /api/inflation,
+    // /api/realized, /api/valuation, /api/pool-pnl) after passing all structural invariants.
+    assert_eq!(clean_report.passed_endpoints, 20);
+    assert_eq!(clean_report.skipped_endpoints, 6);
+    for expected_skip in ["/api/realized", "/api/valuation", "/api/pool-pnl"] {
+        let ep = clean_report
+            .endpoints
+            .iter()
+            .find(|e| e.endpoint == expected_skip)
+            .unwrap_or_else(|| panic!("missing endpoint {expected_skip}"));
+        assert_eq!(ep.status, CheckStatus::Skip, "{expected_skip}: {ep:?}");
+    }
+    for expected_pass in ["/api/utxo-depth", "/api/utxo-survival?latest=1"] {
+        let ep = clean_report
+            .endpoints
+            .iter()
+            .find(|e| e.endpoint == expected_pass)
+            .unwrap_or_else(|| panic!("missing endpoint {expected_pass}"));
+        assert_eq!(ep.status, CheckStatus::Pass, "{expected_pass}: {ep:?}");
+    }
     let total_mismatches: usize = clean_report
         .endpoints
         .iter()
@@ -1495,7 +1950,7 @@ async fn end_to_end_remote_verify_pass_and_tamper_detection() {
     let http_report: VerificationReport = serde_json::from_value(verify_val).unwrap();
     assert!(http_report.ok);
     assert_eq!(http_report.failed_endpoints, 0);
-    assert_eq!(http_report.passed_endpoints, 13);
+    assert_eq!(http_report.passed_endpoints, 20);
 
     // 3. Flip tamper switch (+1 zatoshi on end_supply_zat and +1 on tx_count for day1)
     //    and verify `verify_remote` catches BOTH exact diffs!
@@ -1716,8 +2171,64 @@ async fn cli_binary_help_and_offline_audit() {
     assert!(csv.contains(&chain.day2));
     assert!(csv.contains(&chain.day3));
 
+    // 5. `metrics catalog --json` returns every registered metric in METRIC_CATALOG.
+    let catalog_out = Command::new(bin)
+        .args(["metrics", "catalog", "--json"])
+        .output()
+        .expect("spawn zecstats_core metrics catalog --json");
+    assert!(
+        catalog_out.status.success(),
+        "metrics catalog --json failed: stderr={}",
+        String::from_utf8_lossy(&catalog_out.stderr)
+    );
+    let catalog_docs: Vec<Value> = serde_json::from_slice(&catalog_out.stdout)
+        .expect("metrics catalog --json emits valid JSON array");
+    assert_eq!(catalog_docs.len(), METRIC_CATALOG.len());
+
     // Reference `Pool` so the import is verified against the public enum.
     assert_eq!(Pool::Ironwood.as_str(), "ironwood");
+}
+
+// ---------------------------------------------------------------------------
+// 6. Release Documentation Policy Enforcement
+// ---------------------------------------------------------------------------
+
+#[test]
+fn readme_documents_every_metric_in_catalog() {
+    let readme = include_str!("../README.md");
+
+    for doc in METRIC_CATALOG {
+        let id_token = format!("`{}`", doc.id);
+        assert!(
+            readme.contains(&id_token),
+            "README.md is missing metric id {id_token} ('{}') from METRIC_CATALOG",
+            doc.name
+        );
+        assert!(
+            readme.contains(doc.name),
+            "README.md is missing exact metric name '{}' (id: `{}`) from METRIC_CATALOG",
+            doc.name,
+            doc.id
+        );
+    }
+
+    // Verify explicit ZEC/USD price disclosure & every configurable price source.
+    for required in [
+        "requires_external_price",
+        "--price-source none",
+        "coinmetrics",
+        "kraken",
+        "coinbase",
+        "coingecko",
+        "zecstats",
+        "custom",
+        "csv",
+    ] {
+        assert!(
+            readme.contains(required),
+            "README.md must explicitly document '{required}'"
+        );
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -1798,4 +2309,61 @@ async fn security_ssrf_jsonrpc_error_codes_heavy_gate_and_partial_orchard() {
     assert!(!turnstile.covers_activation);
     assert!(!turnstile.ever_negative);
     assert!(turnstile.min_balance_zat > 0);
+
+    // 5. Inverted date ranges are rejected with 400 / -32602 across REST & JSON-RPC.
+    let (st, body) = get_json(&app, "/v1/daily-stats?from=2026-12-20&to=2026-12-10").await;
+    assert_eq!(st, StatusCode::BAD_REQUEST);
+    assert!(body["error"].as_str().unwrap_or("").contains("invalid date range"));
+
+    let (rpc_st, rpc_val) = post_json(
+        &app,
+        "/rpc",
+        &json!({
+            "jsonrpc": "2.0",
+            "id": "inv-dates",
+            "method": "zecmetrics.dailyStats",
+            "params": { "from": "2026-12-20", "to": "2026-12-10" }
+        }),
+    )
+    .await;
+    assert_eq!(rpc_st, StatusCode::OK);
+    assert_eq!(rpc_val["error"]["code"], -32602);
+
+    // 6. `/v1/prices` returns 404 when no spot or daily prices are cached.
+    let (prices_st, _) = get_json(&app, "/v1/prices").await;
+    assert_eq!(prices_st, StatusCode::NOT_FOUND);
+
+    // 7. CLI `address-history` without `--sync` rejects uncached addresses, and
+    //    CLI `verify` validates `--url` before attempting RPC / `--mode days` auto-sync.
+    let bin = env!("CARGO_BIN_EXE_zecstats_core");
+    let addr_out = Command::new(bin)
+        .args(["address-history", "t1NotCachedAddress11111111111111111", "--db"])
+        .arg(&chain.db_path)
+        .output()
+        .expect("spawn zecstats_core address-history");
+    assert!(!addr_out.status.success());
+    assert!(
+        String::from_utf8_lossy(&addr_out.stderr).contains("pass --sync"),
+        "expected --sync hint in stderr: {}",
+        String::from_utf8_lossy(&addr_out.stderr)
+    );
+
+    let bad_url_out = Command::new(bin)
+        .args([
+            "verify",
+            "--url",
+            "ftp://bad.example.com",
+            "--mode",
+            "days",
+            "--db",
+        ])
+        .arg(&chain.db_path)
+        .output()
+        .expect("spawn zecstats_core verify with bad url");
+    assert!(!bad_url_out.status.success());
+    assert!(
+        String::from_utf8_lossy(&bad_url_out.stderr).contains("http:// or https://"),
+        "expected early URL scheme validation error: {}",
+        String::from_utf8_lossy(&bad_url_out.stderr)
+    );
 }

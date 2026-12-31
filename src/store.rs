@@ -15,18 +15,19 @@
 //!
 //! All monetary amounts are stored as exact integer zatoshis (`i64`).
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::Path;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, LockResult, Mutex, MutexGuard, PoisonError, TryLockError};
 
 use anyhow::{Context, Result, anyhow};
-use chrono::{DateTime, NaiveDate};
+use chrono::{DateTime, Datelike, Duration as ChronoDuration, NaiveDate, Utc};
 use rusqlite::{Connection, OpenFlags, OptionalExtension, Row, ToSql, Transaction, params};
 use serde::{Deserialize, Serialize};
 
 use crate::consensus::{
-    BLOSSOM_HEIGHT, IRONWOOD_HEIGHT, NU7_HEIGHT, Pool, nearest_rank_percentiles,
+    BLOSSOM_HEIGHT, FEE_THRESHOLD_ZAT, IRONWOOD_HEIGHT, NU7_HEIGHT, Pool, SAVINGS_MIN_SECS,
+    nearest_rank_percentiles, zat_to_zec,
 };
 use crate::model::{
     AddressOutput, BlockFlow, BlockStats, DailyFeeStats, DailyNewAddresses, DailyPoolCoinAge,
@@ -34,10 +35,22 @@ use crate::model::{
     IronwoodSourceFlow, IronwoodTxFlow, PoolBalances, PoolTransfer, ScriptKind,
     TransparentActivityRow, UtxoCohortRow,
 };
+use crate::prices::{DailyPrice, SpotPrice};
+use crate::privacy::{
+    AmountUsageRow, BlockPace, NewsEvent, ORCHARD_DISCLOSURE_DATE, OrchardDayFlowInput,
+    OrchardForensicsParams, OrchardForensicsReport, PrivacySuggestionsReport, RecentPrivacyFlow,
+    SUGGEST_MAX_ZEC, SUGGEST_MIN_ZEC, ShameIncident, build_orchard_forensics, compute_block_pace,
+    finalize_privacy_suggestions, nearest_candidate, privacy_candidates,
+};
+use crate::valuation::{TX_VALUE_BUCKETS_PER_DECADE, TxValueHistInput, UtxoPnlCohortInput};
 
 /// Number of read-only SQLite connections opened in [`ReadPool`] for on-disk
 /// databases.
 pub const READ_POOL_SIZE: usize = 8;
+
+/// Chunk size used for keyset-paginated loading of `utxo_survival_map` and
+/// `utxo_depth_map` so reader locks are periodically released.
+const MAP_LOAD_CHUNK_SIZE: i64 = 500_000;
 
 /// Well-known `sync_state` cursor keys.
 pub const CURSOR_BLOCKS: &str = "block_cursor";
@@ -45,13 +58,19 @@ pub const CURSOR_FEES: &str = "fee_cursor";
 pub const CURSOR_ADDRESSES: &str = "address_cursor";
 pub const CURSOR_UTXO: &str = "utxo_cursor";
 pub const CURSOR_ACTIVITY: &str = "activity_cursor";
+pub const CURSOR_SURVIVAL: &str = "survival_cursor";
+pub const CURSOR_DEPTH: &str = "depth_cursor";
+pub const CURSOR_TX_VALUES: &str = "tx_values_cursor";
 
-/// Well-known `sync_state` metadata keys for UTXO reconciliation snapshots and
-/// unrecognized value-pool alerts.
+/// Well-known `sync_state` metadata keys for UTXO reconciliation snapshots,
+/// spot ZEC/USD prices, and unrecognized value-pool alerts.
 pub const STATE_UTXO_RECONCILE_COUNT: &str = "utxo_reconcile_count";
 pub const STATE_UTXO_RECONCILE_VALUE_ZAT: &str = "utxo_reconcile_value_zat";
 pub const STATE_UTXO_RECONCILE_HEIGHT: &str = "utxo_reconcile_height";
 pub const STATE_UNKNOWN_POOL_ID: &str = "unknown_pool_id";
+pub const STATE_SPOT_PRICE_USD: &str = "spot_price_usd";
+pub const STATE_SPOT_PRICE_TS: &str = "spot_price_ts";
+pub const STATE_SPOT_PRICE_SOURCE: &str = "spot_price_source";
 
 /// Canonical order of the 14 half-open shielding histogram buckets.
 const BUCKET_ORDER: [&str; 14] = [
@@ -74,6 +93,9 @@ const BUCKET_ORDER: [&str; 14] = [
 /// Canonical order of transparent UTXO age cohorts.
 const COHORT_ORDER: [&str; 5] = ["<30d", "30-180d", "180d-1y", "1-3y", "3y+"];
 
+/// Canonical order of UTXO depth-from-coinbase buckets.
+const DEPTH_BUCKET_ORDER: [&str; 4] = ["coinbase", "1 hop", "2-3 hops", "4+ hops"];
+
 /// Shield-hop sweep-shape cuts: `(class_prefix, is_sweep_shaped_filter)`.
 const SHIELD_HOP_CUTS: [(&str, Option<i64>); 3] = [
     ("all", None),
@@ -83,6 +105,16 @@ const SHIELD_HOP_CUTS: [(&str, Option<i64>); 3] = [
 
 /// Percentile points computed for `shield_hop_daily`.
 const SHIELD_HOP_PCTS: [f64; 6] = [0.10, 0.25, 0.50, 0.75, 0.90, 0.99];
+
+/// Fixed SQL cuts computed for `tx_value_daily` and `tx_value_hist`.
+const TX_VALUE_CUTS: [(&str, &str); 3] = [
+    ("transparent", "t_inputs > 0 AND shields = 0 AND deshields = 0"),
+    ("deshield", "deshields = 1"),
+    ("all", "1 = 1"),
+];
+
+/// Percentile points computed for `tx_value_daily`.
+const TX_VALUE_PCTS: [f64; 8] = [0.10, 0.25, 0.50, 0.75, 0.90, 0.95, 0.99, 0.999];
 
 // ---------------------------------------------------------------------------
 // Supporting Types
@@ -140,8 +172,267 @@ pub struct StoreStatus {
     pub address_cursor: Option<i64>,
     pub utxo_cursor: Option<i64>,
     pub activity_cursor: Option<i64>,
+    pub survival_cursor: Option<i64>,
+    pub depth_cursor: Option<i64>,
+    pub tx_values_cursor: Option<i64>,
+    pub daily_prices_count: i64,
     pub dirty_dates: i64,
     pub founders_covered: i64,
+}
+
+/// Compact live transparent UTXO metadata stored in `utxo_survival_map`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SurvivalMapEntry {
+    pub creation_day: u16,
+    pub creation_week: u16,
+    pub value_zat: i64,
+}
+
+/// Running creation-week cohort counters stored in `utxo_survival_cohorts`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct SurvivalCohortCounts {
+    pub original_count: i64,
+    pub original_zat: i64,
+    pub surviving_count: i64,
+    pub surviving_zat: i64,
+}
+
+/// In-memory live UTXO survival map keyed by `(txid_hash, vout)`.
+pub type SurvivalStateMap = HashMap<(u64, u32), SurvivalMapEntry>;
+
+/// In-memory creation-week cohort table keyed by week index.
+pub type SurvivalCohortMap = HashMap<u16, SurvivalCohortCounts>;
+
+/// One `(height, time, pool, direction, amount_zat)` flow row joined with block time.
+pub type TimedFlowRow = (i64, i64, Pool, FlowDirection, i64);
+
+/// One cell of the weekly UTXO cohort survival triangle (`utxo_cohort_survival`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UtxoSurvivalRow {
+    pub snapshot_week: String,
+    pub creation_week: String,
+    pub original_count: i64,
+    pub original_zat: i64,
+    pub surviving_count: i64,
+    pub surviving_zat: i64,
+}
+
+/// One `(spend_date, creation_date)` cell of the spend-cohort matrix (`spend_cohorts`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SpendCohortRow {
+    pub spend_date: String,
+    pub creation_date: String,
+    pub value_zat: i64,
+    pub spend_count: i64,
+    pub shielding_value_zat: i64,
+}
+
+/// One depth-from-coinbase cohort snapshot row (`utxo_depth_cohorts`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UtxoDepthRow {
+    pub date: String,
+    pub depth_bucket: String,
+    pub total_zat: i64,
+    pub utxo_count: i64,
+}
+
+/// One non-coinbase transparent-output transaction fact (`tx_transparent_value`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TxTransparentValueRow {
+    pub height: i64,
+    pub tx_idx: i64,
+    pub date: String,
+    pub value_zat: i64,
+    pub t_inputs: i64,
+    pub t_outputs: i64,
+    pub shields: bool,
+    pub deshields: bool,
+}
+
+/// One day/cut summary row from `tx_value_daily`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TxValueDailyRow {
+    pub date: String,
+    pub class: String,
+    pub tx_count: i64,
+    pub total_zat: i64,
+    pub min_zat: i64,
+    pub p10_zat: i64,
+    pub p25_zat: i64,
+    pub p50_zat: i64,
+    pub p75_zat: i64,
+    pub p90_zat: i64,
+    pub p95_zat: i64,
+    pub p99_zat: i64,
+    pub p999_zat: i64,
+    pub max_zat: i64,
+    pub top_value_zat: i64,
+    pub top_value_count: i64,
+}
+
+/// One day/cut/log-bucket histogram row from `tx_value_hist`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TxValueHistRow {
+    pub date: String,
+    pub class: String,
+    pub bucket: i64,
+    pub tx_count: i64,
+    pub total_zat: i64,
+}
+
+impl From<&TxValueHistRow> for TxValueHistInput {
+    fn from(r: &TxValueHistRow) -> Self {
+        Self {
+            date: r.date.clone(),
+            bucket: r.bucket,
+            tx_count: r.tx_count,
+            total_zat: r.total_zat,
+        }
+    }
+}
+
+/// One UTC day's 4-leaf MECE transparent activity rollup (`activity_daily_rollup`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ActivityRollupRow {
+    pub date: String,
+    pub shielded_savings_zat: i64,
+    pub shielded_savings_count: i64,
+    pub shielded_fast_hop_zat: i64,
+    pub shielded_fast_hop_count: i64,
+    pub exchange_shaped_zat: i64,
+    pub exchange_shaped_count: i64,
+    pub ordinary_transparent_zat: i64,
+    pub ordinary_transparent_count: i64,
+}
+
+/// Windowed total `(value_zat, count)` inside an [`ActivityBucketSummary`].
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ActivityWindowTotal {
+    pub value_zat: i64,
+    pub count: i64,
+}
+
+/// Summary for one headline transparent-activity bucket (`exchanges`,
+/// `shielded_savings`, `transient_transparent`) matching `/api/activity`.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct ActivityBucketSummary {
+    pub last_7d: ActivityWindowTotal,
+    pub prior_7d: ActivityWindowTotal,
+    pub last_30d: ActivityWindowTotal,
+    pub trend_pct_7d: Option<f64>,
+}
+
+/// Three headline activity buckets matching `/api/activity`.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct ActivityBuckets {
+    pub exchanges: ActivityBucketSummary,
+    pub shielded_savings: ActivityBucketSummary,
+    pub transient_transparent: ActivityBucketSummary,
+}
+
+/// One bucketed (`daily|weekly|monthly`) time-series row in [`ActivityReport`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ActivitySeriesPoint {
+    pub date: String,
+    pub exchanges_zat: i64,
+    pub shielded_savings_zat: i64,
+    pub transient_transparent_zat: i64,
+}
+
+/// Latest transparent UTXO storage-age snapshot embedded in [`ActivityReport`].
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ActivityStorageSummary {
+    pub date: Option<String>,
+    pub buckets: Vec<UtxoCohortRow>,
+    pub long_term_zat: i64,
+}
+
+/// Ironwood-adjusted 7d vs prior-7d shielding direction embedded in [`ActivityReport`].
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ActivityDirectionSummary {
+    pub shield_zat_7d: i64,
+    pub deshield_zat_7d: i64,
+    pub net_shield_zat_7d: i64,
+    pub shield_zat_prior_7d: i64,
+    pub deshield_zat_prior_7d: i64,
+    pub net_shield_zat_prior_7d: i64,
+}
+
+/// Backfill coverage metadata embedded in [`ActivityReport`].
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct ActivityBackfillInfo {
+    pub activity_cursor: Option<i64>,
+    pub chain_height: Option<i64>,
+    pub activity_backfill_pct: f64,
+    pub earliest_classified_date: Option<String>,
+    pub latest_classified_date: Option<String>,
+}
+
+/// Full transparent activity report matching `/api/activity`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ActivityReport {
+    pub as_of: String,
+    pub window: String,
+    pub backfill: ActivityBackfillInfo,
+    pub buckets: ActivityBuckets,
+    pub daily_series: Vec<ActivitySeriesPoint>,
+    pub storage: ActivityStorageSummary,
+    pub direction: ActivityDirectionSummary,
+}
+
+/// One resolved top transparent address row (`largest_wallets`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LargestWalletRow {
+    pub address: String,
+    pub script_type: String,
+    pub balance_zat: i64,
+    pub utxo_count: i64,
+    pub updated_at: String,
+}
+
+/// Summary of the largest transparent addresses resolved from the top UTXOs.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LargestWalletsReport {
+    pub total_tracked_zat: i64,
+    pub wallet_count: usize,
+    pub updated_at: Option<String>,
+    pub wallets: Vec<LargestWalletRow>,
+}
+
+/// One UTC day's running balance point for a watched transparent address.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AddrBalanceSeriesPoint {
+    pub date: String,
+    pub balance_zat: i64,
+}
+
+/// Per-transaction outputs and spends applied to `addr_watch_outputs`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AddrWatchTxDelta {
+    pub txid: String,
+    pub height: i64,
+    pub time: i64,
+    pub outputs: Vec<(u32, i64)>,
+    pub spends: Vec<(String, u32)>,
+}
+
+/// Stored replay progress for a watched transparent address (`addr_watch_progress`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AddrWatchProgress {
+    pub address: String,
+    pub scanned_to: i64,
+    pub updated_at: String,
+    pub matches_node: Option<bool>,
+}
+
+/// Complete replayed balance history and verification summary for one address.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AddrWatchSummary {
+    pub address: String,
+    pub scanned_to: i64,
+    pub matches_node: Option<bool>,
+    pub current_balance_zat: i64,
+    pub series: Vec<AddrBalanceSeriesPoint>,
 }
 
 // ---------------------------------------------------------------------------
@@ -367,6 +658,8 @@ impl Store {
             tx.query_row("SELECT COUNT(*) FROM dirty_dates", [], |r| r.get(0))?;
         let founders_covered: i64 =
             tx.query_row("SELECT COUNT(*) FROM founders_addresses", [], |r| r.get(0))?;
+        let daily_prices_count: i64 =
+            tx.query_row("SELECT COUNT(*) FROM daily_prices", [], |r| r.get(0))?;
 
         let status = StoreStatus {
             block_count,
@@ -378,6 +671,10 @@ impl Store {
             address_cursor: get_cursor_conn(&tx, CURSOR_ADDRESSES)?,
             utxo_cursor: get_cursor_conn(&tx, CURSOR_UTXO)?,
             activity_cursor: get_cursor_conn(&tx, CURSOR_ACTIVITY)?,
+            survival_cursor: get_cursor_conn(&tx, CURSOR_SURVIVAL)?,
+            depth_cursor: get_cursor_conn(&tx, CURSOR_DEPTH)?,
+            tx_values_cursor: get_cursor_conn(&tx, CURSOR_TX_VALUES)?,
+            daily_prices_count,
             dirty_dates,
             founders_covered,
         };
@@ -604,10 +901,13 @@ impl Store {
         Ok(())
     }
 
-    /// Atomically purge all blocks and per-height child rows strictly above
-    /// `max_height` (e.g. when a reorg shortens the canonical chain below the
-    /// highest stored height), mark every affected UTC date dirty, and clamp
-    /// `CURSOR_BLOCKS` to `<= max_height`.
+    /// Atomically purge all blocks, per-height child rows, and secondary
+    /// per-height index rows (`block_fees`, `transparent_activity`,
+    /// `tx_transparent_value`) strictly above `max_height` (e.g. when a reorg
+    /// shortens the canonical chain below the highest stored height), mark
+    /// every affected UTC date dirty, clamp `CURSOR_BLOCKS`, `CURSOR_FEES`,
+    /// `CURSOR_ACTIVITY`, and `CURSOR_TX_VALUES` to `<= max_height`, and
+    /// recompute/clean affected secondary daily rollups.
     ///
     /// Returns the number of deleted `block_stats` rows.
     pub fn purge_blocks_above(&self, max_height: i64) -> Result<usize> {
@@ -657,6 +957,24 @@ impl Store {
             set_state_conn(&tx, CURSOR_BLOCKS, &max_height.max(0).to_string())?;
         }
 
+        purge_secondary_in_tx(&tx, max_height.saturating_add(1))?;
+
+        tx.commit()?;
+        Ok(deleted)
+    }
+
+    /// Atomically purge secondary reorg-affected per-height rows (`block_fees`,
+    /// `transparent_activity`, `tx_transparent_value`) at `height >= min_height`,
+    /// clamp `CURSOR_FEES`, `CURSOR_ACTIVITY`, and `CURSOR_TX_VALUES` to
+    /// `<= (min_height - 1).max(0)`, and recompute `daily_fee_stats`,
+    /// `activity_daily_rollup`, `shield_hop_daily`, `tx_value_daily`, and
+    /// `tx_value_hist` for every affected date (deleting emptied dates cleanly).
+    ///
+    /// Returns the total number of deleted secondary per-height rows.
+    pub fn purge_secondary_from(&self, min_height: i64) -> Result<usize> {
+        let mut conn = self.lock_writer();
+        let tx = conn.transaction()?;
+        let deleted = purge_secondary_in_tx(&tx, min_height)?;
         tx.commit()?;
         Ok(deleted)
     }
@@ -1249,46 +1567,7 @@ impl Store {
     pub fn recompute_daily_fee_stats(&self, dates: &[String]) -> Result<()> {
         let mut conn = self.lock_writer();
         let tx = conn.transaction()?;
-        {
-            let mut sel = tx.prepare_cached(
-                "SELECT fee_zat FROM block_fees WHERE date = ?1 ORDER BY fee_zat ASC",
-            )?;
-            let mut del = tx.prepare_cached("DELETE FROM daily_fee_stats WHERE date = ?1")?;
-            let mut upsert = tx.prepare_cached(
-                "INSERT OR REPLACE INTO daily_fee_stats (
-                    date, tx_count, total_fee_zat, mean_fee_zat,
-                    min_fee_zat, p10_fee_zat, p25_fee_zat, median_fee_zat,
-                    p75_fee_zat, p90_fee_zat, p99_fee_zat, max_fee_zat
-                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
-            )?;
-
-            for date in dates {
-                let sorted: Vec<i64> = sel
-                    .query_map(params![date], |r| r.get(0))?
-                    .collect::<rusqlite::Result<Vec<_>>>()?;
-                match nearest_rank_percentiles(&sorted) {
-                    None => {
-                        del.execute(params![date])?;
-                    }
-                    Some(p) => {
-                        upsert.execute(params![
-                            date,
-                            p.count as i64,
-                            p.total,
-                            p.mean,
-                            p.min,
-                            p.p10,
-                            p.p25,
-                            p.p50,
-                            p.p75,
-                            p.p90,
-                            p.p99,
-                            p.max,
-                        ])?;
-                    }
-                }
-            }
-        }
+        recompute_daily_fee_stats_in_tx(&tx, dates)?;
         tx.commit()?;
         Ok(())
     }
@@ -1894,32 +2173,7 @@ impl Store {
     pub fn recompute_shield_hops_for_date(&self, date: &str) -> Result<()> {
         let mut conn = self.lock_writer();
         let tx = conn.transaction()?;
-
-        for (base_class, sweep_filter) in SHIELD_HOP_CUTS {
-            let modal_value = match compute_shield_hop_cut(&tx, date, sweep_filter, None)? {
-                Some(stats) => {
-                    let top = stats.top_value_zat;
-                    write_shield_hop_row(&tx, date, base_class, &stats)?;
-                    Some(top)
-                }
-                None => {
-                    write_empty_shield_hop_row(&tx, date, base_class)?;
-                    None
-                }
-            };
-
-            let norepeat_class = format!("{base_class}_norepeat");
-            match modal_value {
-                Some(exclude_val) => {
-                    match compute_shield_hop_cut(&tx, date, sweep_filter, Some(exclude_val))? {
-                        Some(stats) => write_shield_hop_row(&tx, date, &norepeat_class, &stats)?,
-                        None => write_empty_shield_hop_row(&tx, date, &norepeat_class)?,
-                    }
-                }
-                None => write_empty_shield_hop_row(&tx, date, &norepeat_class)?,
-            }
-        }
-
+        recompute_shield_hops_for_date_in_tx(&tx, date, false)?;
         tx.commit()?;
         Ok(())
     }
@@ -2214,6 +2468,2085 @@ impl Store {
             .collect::<rusqlite::Result<Vec<String>>>()?;
         Ok(rows)
     }
+
+    // -----------------------------------------------------------------------
+    // ZEC/USD Prices (Explicitly Disclosed External Feed Storage)
+    // -----------------------------------------------------------------------
+
+    /// Atomically insert or replace daily ZEC/USD price points.
+    ///
+    /// Ignores non-finite or non-positive prices and returns the number of
+    /// rows written.
+    pub fn upsert_daily_prices(&self, rows: &[DailyPrice]) -> Result<usize> {
+        let mut conn = self.lock_writer();
+        let tx = conn.transaction()?;
+        let mut written = 0usize;
+        {
+            let mut stmt = tx.prepare_cached(
+                "INSERT OR REPLACE INTO daily_prices (date, zec_usd, source)
+                 VALUES (?1, ?2, ?3)",
+            )?;
+            for row in rows {
+                if !row.zec_usd.is_finite() || row.zec_usd <= 0.0 {
+                    continue;
+                }
+                stmt.execute(params![&row.date, row.zec_usd, &row.source])?;
+                written += 1;
+            }
+        }
+        tx.commit()?;
+        Ok(written)
+    }
+
+    /// Query stored daily ZEC/USD prices across an optional inclusive
+    /// `[from, to]` date range, ordered by `date ASC`.
+    pub fn get_daily_prices(
+        &self,
+        from: Option<&str>,
+        to: Option<&str>,
+    ) -> Result<Vec<DailyPrice>> {
+        let conn = self.readers.lock_recover();
+        let (where_sql, bind_vals) = date_range_where("date", from, to);
+        let sql = format!(
+            "SELECT date, zec_usd, source
+             FROM daily_prices{where_sql}
+             ORDER BY date ASC"
+        );
+        let params_refs: Vec<&dyn ToSql> = bind_vals.iter().map(|s| s as &dyn ToSql).collect();
+        let mut stmt = conn.prepare(&sql)?;
+        let rows = stmt
+            .query_map(params_refs.as_slice(), |r| {
+                Ok(DailyPrice {
+                    date: r.get(0)?,
+                    zec_usd: r.get(1)?,
+                    source: r.get(2)?,
+                })
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        Ok(rows)
+    }
+
+    /// Load all positive stored daily ZEC/USD prices into a sorted
+    /// `BTreeMap<date, zec_usd>` paired with the latest row's source name
+    /// (or `"none"` when empty).
+    pub fn get_daily_price_map(&self) -> Result<(BTreeMap<String, f64>, String)> {
+        let rows = self.get_daily_prices(None, None)?;
+        let mut map = BTreeMap::new();
+        let mut source = "none".to_string();
+        for row in rows {
+            if row.zec_usd.is_finite() && row.zec_usd > 0.0 {
+                map.insert(row.date, row.zec_usd);
+                source = row.source;
+            }
+        }
+        Ok((map, source))
+    }
+
+    /// Atomically persist the latest ZEC/USD spot price quote in `sync_state`.
+    pub fn save_spot_price(&self, spot: &SpotPrice) -> Result<()> {
+        if !spot.zec_usd.is_finite() || spot.zec_usd <= 0.0 {
+            anyhow::bail!("refusing to save non-positive spot price: {}", spot.zec_usd);
+        }
+        let mut conn = self.lock_writer();
+        let tx = conn.transaction()?;
+        set_state_conn(&tx, STATE_SPOT_PRICE_USD, &spot.zec_usd.to_string())?;
+        set_state_conn(&tx, STATE_SPOT_PRICE_TS, &spot.timestamp)?;
+        set_state_conn(&tx, STATE_SPOT_PRICE_SOURCE, &spot.source)?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Read the cached ZEC/USD spot price quote from `sync_state` inside a
+    /// single deferred read transaction.
+    pub fn get_spot_price(&self) -> Result<Option<SpotPrice>> {
+        let conn = self.readers.lock_recover();
+        let tx = conn.unchecked_transaction()?;
+        let usd = get_state_conn(&tx, STATE_SPOT_PRICE_USD)?;
+        let ts = get_state_conn(&tx, STATE_SPOT_PRICE_TS)?;
+        let src = get_state_conn(&tx, STATE_SPOT_PRICE_SOURCE)?;
+        tx.commit()?;
+        Ok(match (usd, ts, src) {
+            (Some(u), Some(timestamp), Some(source)) => {
+                let zec_usd: f64 = u
+                    .parse()
+                    .with_context(|| format!("parsing stored spot_price_usd '{u}'"))?;
+                if zec_usd.is_finite() && zec_usd > 0.0 {
+                    Some(SpotPrice {
+                        timestamp,
+                        zec_usd,
+                        source,
+                    })
+                } else {
+                    None
+                }
+            }
+            _ => None,
+        })
+    }
+
+    // -----------------------------------------------------------------------
+    // UTXO Survival, Spend Cohorts & Depth
+    // -----------------------------------------------------------------------
+
+    /// Reload persisted `utxo_survival_map` and `utxo_survival_cohorts` state
+    /// for resumable survival replay, reading `utxo_survival_map` in keyset-
+    /// paginated 500,000-row chunks and releasing the reader mutex between chunks.
+    pub fn load_survival_state(&self) -> Result<(SurvivalStateMap, SurvivalCohortMap)> {
+        self.load_survival_state_chunked(MAP_LOAD_CHUNK_SIZE)
+    }
+
+    fn load_survival_state_chunked(
+        &self,
+        chunk_size: i64,
+    ) -> Result<(SurvivalStateMap, SurvivalCohortMap)> {
+        let limit = chunk_size.max(1);
+        let mut map = HashMap::new();
+        let mut cursor: Option<(i64, i64)> = None;
+
+        loop {
+            let conn = self.readers.lock_recover();
+            let mut count = 0i64;
+            let mut last_key = cursor;
+            match cursor {
+                None => {
+                    let mut stmt = conn.prepare(
+                        "SELECT txid_hash, vout, creation_day, creation_week, value_zat
+                         FROM utxo_survival_map
+                         ORDER BY txid_hash, vout
+                         LIMIT ?1",
+                    )?;
+                    let mut rows = stmt.query(params![limit])?;
+                    while let Some(r) = rows.next()? {
+                        let h: i64 = r.get(0)?;
+                        let v: i64 = r.get(1)?;
+                        let day: i64 = r.get(2)?;
+                        let wk: i64 = r.get(3)?;
+                        let val: i64 = r.get(4)?;
+                        map.insert(
+                            (h as u64, v as u32),
+                            SurvivalMapEntry {
+                                creation_day: day.clamp(0, u16::MAX as i64) as u16,
+                                creation_week: wk.clamp(0, u16::MAX as i64) as u16,
+                                value_zat: val,
+                            },
+                        );
+                        last_key = Some((h, v));
+                        count += 1;
+                    }
+                }
+                Some((lh, lv)) => {
+                    let mut stmt = conn.prepare(
+                        "SELECT txid_hash, vout, creation_day, creation_week, value_zat
+                         FROM utxo_survival_map
+                         WHERE txid_hash > ?1 OR (txid_hash = ?1 AND vout > ?2)
+                         ORDER BY txid_hash, vout
+                         LIMIT ?3",
+                    )?;
+                    let mut rows = stmt.query(params![lh, lv, limit])?;
+                    while let Some(r) = rows.next()? {
+                        let h: i64 = r.get(0)?;
+                        let v: i64 = r.get(1)?;
+                        let day: i64 = r.get(2)?;
+                        let wk: i64 = r.get(3)?;
+                        let val: i64 = r.get(4)?;
+                        map.insert(
+                            (h as u64, v as u32),
+                            SurvivalMapEntry {
+                                creation_day: day.clamp(0, u16::MAX as i64) as u16,
+                                creation_week: wk.clamp(0, u16::MAX as i64) as u16,
+                                value_zat: val,
+                            },
+                        );
+                        last_key = Some((h, v));
+                        count += 1;
+                    }
+                }
+            }
+            drop(conn);
+            cursor = last_key;
+            if count < limit {
+                break;
+            }
+        }
+
+        let mut cohorts = HashMap::new();
+        {
+            let conn = self.readers.lock_recover();
+            let mut stmt = conn.prepare(
+                "SELECT creation_week, original_count, original_zat,
+                        surviving_count, surviving_zat
+                 FROM utxo_survival_cohorts",
+            )?;
+            let mut rows = stmt.query([])?;
+            while let Some(r) = rows.next()? {
+                let wk: i64 = r.get(0)?;
+                cohorts.insert(
+                    wk.clamp(0, u16::MAX as i64) as u16,
+                    SurvivalCohortCounts {
+                        original_count: r.get(1)?,
+                        original_zat: r.get(2)?,
+                        surviving_count: r.get(3)?,
+                        surviving_zat: r.get(4)?,
+                    },
+                );
+            }
+        }
+        Ok((map, cohorts))
+    }
+
+    /// Atomically persist touched `utxo_survival_map` deltas, running
+    /// `utxo_survival_cohorts`, accumulating `spend_cohorts` &
+    /// `utxo_creation_cohorts` deltas, and advance `CURSOR_SURVIVAL`.
+    pub fn persist_survival_state(
+        &self,
+        touched: &HashSet<(u64, u32)>,
+        map: &HashMap<(u64, u32), SurvivalMapEntry>,
+        cohorts: &HashMap<u16, SurvivalCohortCounts>,
+        spend_cells: &HashMap<(String, String), (i64, i64, i64)>,
+        created_days: &HashMap<String, (i64, i64)>,
+        new_cursor: i64,
+    ) -> Result<()> {
+        let mut conn = self.lock_writer();
+        let tx = conn.transaction()?;
+        {
+            let mut del = tx.prepare_cached(
+                "DELETE FROM utxo_survival_map WHERE txid_hash = ?1 AND vout = ?2",
+            )?;
+            let mut ins = tx.prepare_cached(
+                "INSERT OR REPLACE INTO utxo_survival_map
+                 (txid_hash, vout, creation_day, creation_week, value_zat)
+                 VALUES (?1, ?2, ?3, ?4, ?5)",
+            )?;
+            for &(h, v) in touched {
+                match map.get(&(h, v)) {
+                    Some(e) => {
+                        ins.execute(params![
+                            h as i64,
+                            v as i64,
+                            e.creation_day as i64,
+                            e.creation_week as i64,
+                            e.value_zat,
+                        ])?;
+                    }
+                    None => {
+                        del.execute(params![h as i64, v as i64])?;
+                    }
+                }
+            }
+
+            let mut cins = tx.prepare_cached(
+                "INSERT OR REPLACE INTO utxo_survival_cohorts
+                 (creation_week, original_count, original_zat, surviving_count, surviving_zat)
+                 VALUES (?1, ?2, ?3, ?4, ?5)",
+            )?;
+            for (&wk, c) in cohorts {
+                cins.execute(params![
+                    wk as i64,
+                    c.original_count,
+                    c.original_zat,
+                    c.surviving_count,
+                    c.surviving_zat,
+                ])?;
+            }
+
+            let mut sins = tx.prepare_cached(
+                "INSERT INTO spend_cohorts
+                 (spend_date, creation_date, value_zat, spend_count, shielding_value_zat)
+                 VALUES (?1, ?2, ?3, ?4, ?5)
+                 ON CONFLICT(spend_date, creation_date) DO UPDATE SET
+                     value_zat = value_zat + excluded.value_zat,
+                     spend_count = spend_count + excluded.spend_count,
+                     shielding_value_zat = shielding_value_zat + excluded.shielding_value_zat",
+            )?;
+            for ((spend_date, creation_date), &(val, cnt, shield_val)) in spend_cells {
+                sins.execute(params![spend_date, creation_date, val, cnt, shield_val])?;
+            }
+
+            let mut cr_ins = tx.prepare_cached(
+                "INSERT INTO utxo_creation_cohorts (creation_date, value_zat, utxo_count)
+                 VALUES (?1, ?2, ?3)
+                 ON CONFLICT(creation_date) DO UPDATE SET
+                     value_zat = value_zat + excluded.value_zat,
+                     utxo_count = utxo_count + excluded.utxo_count",
+            )?;
+            for (creation_date, &(val, cnt)) in created_days {
+                cr_ins.execute(params![creation_date, val, cnt])?;
+            }
+        }
+        set_state_conn(&tx, CURSOR_SURVIVAL, &new_cursor.to_string())?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Atomically write one weekly snapshot row-set into `utxo_cohort_survival`.
+    pub fn write_survival_snapshot(
+        &self,
+        snapshot_week: &str,
+        rows: &[(String, SurvivalCohortCounts)],
+    ) -> Result<()> {
+        let mut conn = self.lock_writer();
+        let tx = conn.transaction()?;
+        {
+            let mut ins = tx.prepare_cached(
+                "INSERT OR REPLACE INTO utxo_cohort_survival
+                 (snapshot_week, creation_week, original_count, original_zat,
+                  surviving_count, surviving_zat)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+            )?;
+            for (creation_week, c) in rows {
+                if c.original_count <= 0 {
+                    continue;
+                }
+                ins.execute(params![
+                    snapshot_week,
+                    creation_week,
+                    c.original_count,
+                    c.original_zat,
+                    c.surviving_count,
+                    c.surviving_zat,
+                ])?;
+            }
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Query the weekly cohort survival triangle (`utxo_cohort_survival`).
+    ///
+    /// When `latest_only` is `true`, returns only the newest `snapshot_week`
+    /// slice ordered by `creation_week ASC`.
+    pub fn get_utxo_survival(&self, latest_only: bool) -> Result<Vec<UtxoSurvivalRow>> {
+        let conn = self.readers.lock_recover();
+        let order = if latest_only { "DESC" } else { "ASC" };
+        let sql = format!(
+            "SELECT snapshot_week, creation_week, original_count, original_zat,
+                    surviving_count, surviving_zat
+             FROM utxo_cohort_survival
+             ORDER BY snapshot_week {order}, creation_week ASC"
+        );
+        let mut stmt = conn.prepare(&sql)?;
+        let iter = stmt.query_map([], |r| {
+            Ok(UtxoSurvivalRow {
+                snapshot_week: r.get(0)?,
+                creation_week: r.get(1)?,
+                original_count: r.get(2)?,
+                original_zat: r.get(3)?,
+                surviving_count: r.get(4)?,
+                surviving_zat: r.get(5)?,
+            })
+        })?;
+        let mut out = Vec::new();
+        let mut latest_week: Option<String> = None;
+        for row_res in iter {
+            let row = row_res?;
+            if latest_only {
+                match &latest_week {
+                    None => latest_week = Some(row.snapshot_week.clone()),
+                    Some(w) if *w != row.snapshot_week => break,
+                    _ => {}
+                }
+            }
+            out.push(row);
+        }
+        Ok(out)
+    }
+
+    /// Query the transparent spend-cohort matrix (`spend_cohorts`) across an
+    /// optional inclusive `[from, to]` spend-date range.
+    pub fn get_spend_cohorts(
+        &self,
+        from: Option<&str>,
+        to: Option<&str>,
+    ) -> Result<Vec<SpendCohortRow>> {
+        let conn = self.readers.lock_recover();
+        let (where_sql, bind_vals) = date_range_where("spend_date", from, to);
+        let sql = format!(
+            "SELECT spend_date, creation_date, value_zat, spend_count, shielding_value_zat
+             FROM spend_cohorts{where_sql}
+             ORDER BY spend_date ASC, creation_date ASC"
+        );
+        let params_refs: Vec<&dyn ToSql> = bind_vals.iter().map(|s| s as &dyn ToSql).collect();
+        let mut stmt = conn.prepare(&sql)?;
+        let rows = stmt
+            .query_map(params_refs.as_slice(), |r| {
+                Ok(SpendCohortRow {
+                    spend_date: r.get(0)?,
+                    creation_date: r.get(1)?,
+                    value_zat: r.get(2)?,
+                    spend_count: r.get(3)?,
+                    shielding_value_zat: r.get(4)?,
+                })
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        Ok(rows)
+    }
+
+    /// Reload persisted `utxo_depth_map` for resumable depth-from-coinbase
+    /// replay in keyset-paginated 500,000-row chunks, releasing the reader
+    /// mutex between chunks.
+    pub fn load_depth_state(&self) -> Result<HashMap<(u64, u32), (u8, i64)>> {
+        self.load_depth_state_chunked(MAP_LOAD_CHUNK_SIZE)
+    }
+
+    fn load_depth_state_chunked(
+        &self,
+        chunk_size: i64,
+    ) -> Result<HashMap<(u64, u32), (u8, i64)>> {
+        let limit = chunk_size.max(1);
+        let mut map = HashMap::new();
+        let mut cursor: Option<(i64, i64)> = None;
+
+        loop {
+            let conn = self.readers.lock_recover();
+            let mut count = 0i64;
+            let mut last_key = cursor;
+            match cursor {
+                None => {
+                    let mut stmt = conn.prepare(
+                        "SELECT txid_hash, vout, depth, value_zat
+                         FROM utxo_depth_map
+                         ORDER BY txid_hash, vout
+                         LIMIT ?1",
+                    )?;
+                    let mut rows = stmt.query(params![limit])?;
+                    while let Some(r) = rows.next()? {
+                        let h: i64 = r.get(0)?;
+                        let v: i64 = r.get(1)?;
+                        let d: i64 = r.get(2)?;
+                        let val: i64 = r.get(3)?;
+                        map.insert(
+                            (h as u64, v as u32),
+                            (d.clamp(0, u8::MAX as i64) as u8, val),
+                        );
+                        last_key = Some((h, v));
+                        count += 1;
+                    }
+                }
+                Some((lh, lv)) => {
+                    let mut stmt = conn.prepare(
+                        "SELECT txid_hash, vout, depth, value_zat
+                         FROM utxo_depth_map
+                         WHERE txid_hash > ?1 OR (txid_hash = ?1 AND vout > ?2)
+                         ORDER BY txid_hash, vout
+                         LIMIT ?3",
+                    )?;
+                    let mut rows = stmt.query(params![lh, lv, limit])?;
+                    while let Some(r) = rows.next()? {
+                        let h: i64 = r.get(0)?;
+                        let v: i64 = r.get(1)?;
+                        let d: i64 = r.get(2)?;
+                        let val: i64 = r.get(3)?;
+                        map.insert(
+                            (h as u64, v as u32),
+                            (d.clamp(0, u8::MAX as i64) as u8, val),
+                        );
+                        last_key = Some((h, v));
+                        count += 1;
+                    }
+                }
+            }
+            drop(conn);
+            cursor = last_key;
+            if count < limit {
+                break;
+            }
+        }
+        Ok(map)
+    }
+
+    /// Atomically persist touched `utxo_depth_map` deltas and advance `CURSOR_DEPTH`.
+    pub fn persist_depth_state(
+        &self,
+        touched: &HashSet<(u64, u32)>,
+        map: &HashMap<(u64, u32), (u8, i64)>,
+        new_cursor: i64,
+    ) -> Result<()> {
+        let mut conn = self.lock_writer();
+        let tx = conn.transaction()?;
+        {
+            let mut del = tx.prepare_cached(
+                "DELETE FROM utxo_depth_map WHERE txid_hash = ?1 AND vout = ?2",
+            )?;
+            let mut ins = tx.prepare_cached(
+                "INSERT OR REPLACE INTO utxo_depth_map (txid_hash, vout, depth, value_zat)
+                 VALUES (?1, ?2, ?3, ?4)",
+            )?;
+            for &(h, v) in touched {
+                match map.get(&(h, v)) {
+                    Some(&(d, val)) => {
+                        ins.execute(params![h as i64, v as i64, d as i64, val])?;
+                    }
+                    None => {
+                        del.execute(params![h as i64, v as i64])?;
+                    }
+                }
+            }
+        }
+        set_state_conn(&tx, CURSOR_DEPTH, &new_cursor.to_string())?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Aggregate `map` into the 4 depth-from-coinbase buckets (`coinbase`,
+    /// `1 hop`, `2-3 hops`, `4+ hops`) and atomically replace `utxo_depth_cohorts`
+    /// for `date`.
+    pub fn write_depth_snapshot(
+        &self,
+        date: &str,
+        map: &HashMap<(u64, u32), (u8, i64)>,
+    ) -> Result<Vec<UtxoDepthRow>> {
+        let mut buckets: HashMap<&'static str, (i64, i64)> = HashMap::new();
+        for &(depth, val) in map.values() {
+            let bucket = match depth {
+                0 => "coinbase",
+                1 => "1 hop",
+                2..=3 => "2-3 hops",
+                _ => "4+ hops",
+            };
+            let entry = buckets.entry(bucket).or_insert((0, 0));
+            entry.0 += val;
+            entry.1 += 1;
+        }
+
+        let mut rows: Vec<UtxoDepthRow> = buckets
+            .into_iter()
+            .map(|(depth_bucket, (total_zat, utxo_count))| UtxoDepthRow {
+                date: date.to_string(),
+                depth_bucket: depth_bucket.to_string(),
+                total_zat,
+                utxo_count,
+            })
+            .collect();
+        rows.sort_by_key(|r| depth_bucket_rank(&r.depth_bucket));
+
+        let mut conn = self.lock_writer();
+        let tx = conn.transaction()?;
+        tx.execute("DELETE FROM utxo_depth_cohorts WHERE date = ?1", params![date])?;
+        {
+            let mut ins = tx.prepare_cached(
+                "INSERT INTO utxo_depth_cohorts (date, depth_bucket, total_zat, utxo_count)
+                 VALUES (?1, ?2, ?3, ?4)",
+            )?;
+            for row in &rows {
+                ins.execute(params![
+                    &row.date,
+                    &row.depth_bucket,
+                    row.total_zat,
+                    row.utxo_count,
+                ])?;
+            }
+        }
+        tx.commit()?;
+        Ok(rows)
+    }
+
+    /// Query `utxo_depth_cohorts` across an optional inclusive `[from, to]`
+    /// date range, ordered by `date ASC` and canonical depth-bucket order.
+    pub fn get_utxo_depth(
+        &self,
+        from: Option<&str>,
+        to: Option<&str>,
+    ) -> Result<Vec<UtxoDepthRow>> {
+        let conn = self.readers.lock_recover();
+        let (where_sql, bind_vals) = date_range_where("date", from, to);
+        let sql = format!(
+            "SELECT date, depth_bucket, total_zat, utxo_count
+             FROM utxo_depth_cohorts{where_sql}
+             ORDER BY date ASC, depth_bucket ASC"
+        );
+        let params_refs: Vec<&dyn ToSql> = bind_vals.iter().map(|s| s as &dyn ToSql).collect();
+        let mut stmt = conn.prepare(&sql)?;
+        let mut rows = stmt
+            .query_map(params_refs.as_slice(), |r| {
+                Ok(UtxoDepthRow {
+                    date: r.get(0)?,
+                    depth_bucket: r.get(1)?,
+                    total_zat: r.get(2)?,
+                    utxo_count: r.get(3)?,
+                })
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        rows.sort_by(|a, b| {
+            a.date
+                .cmp(&b.date)
+                .then_with(|| depth_bucket_rank(&a.depth_bucket).cmp(&depth_bucket_rank(&b.depth_bucket)))
+        });
+        Ok(rows)
+    }
+
+    // -----------------------------------------------------------------------
+    // Transaction Values (`tx_transparent_value`, `tx_value_daily`, `tx_value_hist`)
+    // -----------------------------------------------------------------------
+
+    /// Atomically persist per-transaction transparent output values and
+    /// optionally advance `CURSOR_TX_VALUES`.
+    ///
+    /// When `height_range` is `Some((lo, hi))`, collects all distinct prior
+    /// dates across `lo..=hi`, deletes stale rows in that inclusive range
+    /// before inserting `rows`, and returns those prior dates so callers
+    /// recompute their `tx_value_daily` / `tx_value_hist` rollups too.
+    pub fn write_tx_value_batch(
+        &self,
+        rows: &[TxTransparentValueRow],
+        height_range: Option<(i64, i64)>,
+        new_cursor: Option<i64>,
+    ) -> Result<Vec<String>> {
+        let mut conn = self.lock_writer();
+        let tx = conn.transaction()?;
+        let mut prior_dates = Vec::new();
+        {
+            if let Some((lo, hi)) = height_range {
+                let mut sel_prior = tx.prepare_cached(
+                    "SELECT DISTINCT date FROM tx_transparent_value
+                     WHERE height BETWEEN ?1 AND ?2
+                     ORDER BY date ASC",
+                )?;
+                prior_dates = sel_prior
+                    .query_map(params![lo, hi], |r| r.get(0))?
+                    .collect::<rusqlite::Result<Vec<String>>>()?;
+                tx.execute(
+                    "DELETE FROM tx_transparent_value WHERE height BETWEEN ?1 AND ?2",
+                    params![lo, hi],
+                )?;
+            }
+
+            let mut ins = tx.prepare_cached(
+                "INSERT OR REPLACE INTO tx_transparent_value (
+                    height, tx_idx, date, value_zat, t_inputs, t_outputs, shields, deshields
+                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+            )?;
+            for r in rows {
+                ins.execute(params![
+                    r.height,
+                    r.tx_idx,
+                    &r.date,
+                    r.value_zat,
+                    r.t_inputs,
+                    r.t_outputs,
+                    i64::from(r.shields),
+                    i64::from(r.deshields),
+                ])?;
+            }
+        }
+        if let Some(cursor) = new_cursor {
+            set_state_conn(&tx, CURSOR_TX_VALUES, &cursor.to_string())?;
+        }
+        tx.commit()?;
+        Ok(prior_dates)
+    }
+
+    /// Return the lowest block height stored in `tx_transparent_value`, or
+    /// `None` if empty.
+    pub fn get_tx_value_min_height(&self) -> Result<Option<i64>> {
+        let conn = self.readers.lock_recover();
+        let min_h: Option<i64> =
+            conn.query_row("SELECT MIN(height) FROM tx_transparent_value", [], |r| {
+                r.get(0)
+            })?;
+        Ok(min_h)
+    }
+
+    /// Recompute `tx_value_daily` and `tx_value_hist` for all three cuts
+    /// (`transparent`, `deshield`, `all`) on `date` using streaming
+    /// nearest-rank percentiles (`p10..p999`), exact modal `(top_value_zat,
+    /// top_value_count)`, and 20-bucket/decade log10 histograms.
+    pub fn recompute_tx_values_for_date(&self, date: &str) -> Result<()> {
+        let mut conn = self.lock_writer();
+        let tx = conn.transaction()?;
+        recompute_tx_values_for_date_in_tx(&tx, date, false)?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Query `tx_value_daily` with optional `class`, `from`, and `to` filters,
+    /// ordered by `date ASC, class ASC`.
+    pub fn get_tx_value_daily(
+        &self,
+        class: Option<&str>,
+        from: Option<&str>,
+        to: Option<&str>,
+    ) -> Result<Vec<TxValueDailyRow>> {
+        let conn = self.readers.lock_recover();
+        let (where_sql, bind_vals) = class_date_range_where(class, from, to);
+        let sql = format!(
+            "SELECT date, class, tx_count, total_zat, min_zat,
+                    p10_zat, p25_zat, p50_zat, p75_zat, p90_zat, p95_zat, p99_zat, p999_zat,
+                    max_zat, top_value_zat, top_value_count
+             FROM tx_value_daily{where_sql}
+             ORDER BY date ASC, class ASC"
+        );
+        let params_refs: Vec<&dyn ToSql> = bind_vals.iter().map(|s| s as &dyn ToSql).collect();
+        let mut stmt = conn.prepare(&sql)?;
+        let rows = stmt
+            .query_map(params_refs.as_slice(), |r| {
+                Ok(TxValueDailyRow {
+                    date: r.get(0)?,
+                    class: r.get(1)?,
+                    tx_count: r.get(2)?,
+                    total_zat: r.get(3)?,
+                    min_zat: r.get(4)?,
+                    p10_zat: r.get(5)?,
+                    p25_zat: r.get(6)?,
+                    p50_zat: r.get(7)?,
+                    p75_zat: r.get(8)?,
+                    p90_zat: r.get(9)?,
+                    p95_zat: r.get(10)?,
+                    p99_zat: r.get(11)?,
+                    p999_zat: r.get(12)?,
+                    max_zat: r.get(13)?,
+                    top_value_zat: r.get(14)?,
+                    top_value_count: r.get(15)?,
+                })
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        Ok(rows)
+    }
+
+    /// Query `tx_value_hist` with optional `class`, `from`, and `to` filters,
+    /// ordered by `date ASC, class ASC, bucket ASC`.
+    pub fn get_tx_value_hist(
+        &self,
+        class: Option<&str>,
+        from: Option<&str>,
+        to: Option<&str>,
+    ) -> Result<Vec<TxValueHistRow>> {
+        let conn = self.readers.lock_recover();
+        let (where_sql, bind_vals) = class_date_range_where(class, from, to);
+        let sql = format!(
+            "SELECT date, class, bucket, tx_count, total_zat
+             FROM tx_value_hist{where_sql}
+             ORDER BY date ASC, class ASC, bucket ASC"
+        );
+        let params_refs: Vec<&dyn ToSql> = bind_vals.iter().map(|s| s as &dyn ToSql).collect();
+        let mut stmt = conn.prepare(&sql)?;
+        let rows = stmt
+            .query_map(params_refs.as_slice(), |r| {
+                Ok(TxValueHistRow {
+                    date: r.get(0)?,
+                    class: r.get(1)?,
+                    bucket: r.get(2)?,
+                    tx_count: r.get(3)?,
+                    total_zat: r.get(4)?,
+                })
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        Ok(rows)
+    }
+
+    // -----------------------------------------------------------------------
+    // Activity Daily Rollup & `/api/activity` Report
+    // -----------------------------------------------------------------------
+
+    /// Recompute the 4-leaf MECE `activity_daily_rollup` row for `date` from
+    /// `transparent_activity`. Deletes the rollup row if no activity rows
+    /// remain for `date`.
+    pub fn recompute_activity_rollup_for_date(&self, date: &str) -> Result<()> {
+        let mut conn = self.lock_writer();
+        let tx = conn.transaction()?;
+        recompute_activity_rollup_for_date_in_tx(&tx, date)?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Query `activity_daily_rollup` across an optional inclusive `[from, to]`
+    /// date range, ordered by `date ASC`.
+    pub fn get_activity_daily_rollup(
+        &self,
+        from: Option<&str>,
+        to: Option<&str>,
+    ) -> Result<Vec<ActivityRollupRow>> {
+        let conn = self.readers.lock_recover();
+        let (where_sql, bind_vals) = date_range_where("date", from, to);
+        let sql = format!(
+            "SELECT date,
+                    shielded_savings_zat, shielded_savings_count,
+                    shielded_fast_hop_zat, shielded_fast_hop_count,
+                    exchange_shaped_zat, exchange_shaped_count,
+                    ordinary_transparent_zat, ordinary_transparent_count
+             FROM activity_daily_rollup{where_sql}
+             ORDER BY date ASC"
+        );
+        let params_refs: Vec<&dyn ToSql> = bind_vals.iter().map(|s| s as &dyn ToSql).collect();
+        let mut stmt = conn.prepare(&sql)?;
+        let rows = stmt
+            .query_map(params_refs.as_slice(), |r| {
+                Ok(ActivityRollupRow {
+                    date: r.get(0)?,
+                    shielded_savings_zat: r.get(1)?,
+                    shielded_savings_count: r.get(2)?,
+                    shielded_fast_hop_zat: r.get(3)?,
+                    shielded_fast_hop_count: r.get(4)?,
+                    exchange_shaped_zat: r.get(5)?,
+                    exchange_shaped_count: r.get(6)?,
+                    ordinary_transparent_zat: r.get(7)?,
+                    ordinary_transparent_count: r.get(8)?,
+                })
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        Ok(rows)
+    }
+
+    /// Load the `/api/activity`-compatible [`ActivityReport`] bucketed by
+    /// `window` (`"daily"`, `"weekly"`, or `"monthly"`, defaulting to
+    /// `"weekly"`). Anchors the 7d / prior-7d / 30d windows on `MAX(date)` from
+    /// `daily_stats` (falling back to `MAX(date)` from `activity_daily_rollup`,
+    /// then UTC today).
+    pub fn load_activity_report(&self, window: &str) -> Result<ActivityReport> {
+        self.load_activity_report_internal(window, None)
+    }
+
+    /// Load [`ActivityReport`] anchored explicitly on `as_of`.
+    pub fn load_activity_report_as_of(
+        &self,
+        window: &str,
+        as_of: NaiveDate,
+    ) -> Result<ActivityReport> {
+        self.load_activity_report_internal(window, Some(as_of))
+    }
+
+    fn load_activity_report_internal(
+        &self,
+        window: &str,
+        explicit_as_of: Option<NaiveDate>,
+    ) -> Result<ActivityReport> {
+        let norm_window = match window {
+            "daily" => "daily",
+            "monthly" => "monthly",
+            _ => "weekly",
+        };
+
+        let conn = self.readers.lock_recover();
+        let tx = conn.unchecked_transaction()?;
+
+        let activity_cursor = get_cursor_conn(&tx, CURSOR_ACTIVITY)?;
+        let chain_height: Option<i64> =
+            tx.query_row("SELECT MAX(height) FROM block_stats", [], |r| r.get(0))?;
+        let (earliest_date, latest_date): (Option<String>, Option<String>) = tx.query_row(
+            "SELECT MIN(date), MAX(date) FROM activity_daily_rollup",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )?;
+        let latest_daily_date: Option<String> =
+            tx.query_row("SELECT MAX(date) FROM daily_stats", [], |r| r.get(0))?;
+
+        let as_of_date = explicit_as_of
+            .or_else(|| {
+                latest_daily_date
+                    .as_deref()
+                    .or(latest_date.as_deref())
+                    .and_then(|s| NaiveDate::parse_from_str(s, "%Y-%m-%d").ok())
+            })
+            .unwrap_or_else(|| Utc::now().date_naive());
+
+        let day_str = |days_ago: i64| -> String {
+            (as_of_date - ChronoDuration::days(days_ago))
+                .format("%Y-%m-%d")
+                .to_string()
+        };
+
+        type Window8 = (i64, i64, i64, i64, i64, i64, i64, i64);
+        let bucket_window = |from: &str, to: &str| -> Result<Window8> {
+            let row = tx.query_row(
+                "SELECT COALESCE(SUM(shielded_savings_zat), 0),
+                        COALESCE(SUM(shielded_savings_count), 0),
+                        COALESCE(SUM(shielded_fast_hop_zat), 0),
+                        COALESCE(SUM(shielded_fast_hop_count), 0),
+                        COALESCE(SUM(exchange_shaped_zat), 0),
+                        COALESCE(SUM(exchange_shaped_count), 0),
+                        COALESCE(SUM(ordinary_transparent_zat), 0),
+                        COALESCE(SUM(ordinary_transparent_count), 0)
+                 FROM activity_daily_rollup
+                 WHERE date >= ?1 AND date <= ?2",
+                params![from, to],
+                |r| {
+                    Ok((
+                        r.get(0)?,
+                        r.get(1)?,
+                        r.get(2)?,
+                        r.get(3)?,
+                        r.get(4)?,
+                        r.get(5)?,
+                        r.get(6)?,
+                        r.get(7)?,
+                    ))
+                },
+            )?;
+            Ok(row)
+        };
+
+        // Inclusive-inclusive 7-day windows: [d-6..=d] (7 days) vs [d-13..=d-7] (7 days).
+        let last_7 = bucket_window(&day_str(6), &day_str(0))?;
+        let prior_7 = bucket_window(&day_str(13), &day_str(7))?;
+        let last_30 = bucket_window(&day_str(29), &day_str(0))?;
+
+        let make_bucket = |extract: fn(Window8) -> ActivityWindowTotal| -> ActivityBucketSummary {
+            let l7 = extract(last_7);
+            let p7 = extract(prior_7);
+            let l30 = extract(last_30);
+            let trend_pct_7d = if p7.value_zat > 0 {
+                Some((l7.value_zat as f64 - p7.value_zat as f64) / p7.value_zat as f64 * 100.0)
+            } else {
+                None
+            };
+            ActivityBucketSummary {
+                last_7d: l7,
+                prior_7d: p7,
+                last_30d: l30,
+                trend_pct_7d,
+            }
+        };
+
+        let buckets = ActivityBuckets {
+            exchanges: make_bucket(|w| ActivityWindowTotal {
+                value_zat: w.4,
+                count: w.5,
+            }),
+            shielded_savings: make_bucket(|w| ActivityWindowTotal {
+                value_zat: w.0,
+                count: w.1,
+            }),
+            transient_transparent: make_bucket(|w| ActivityWindowTotal {
+                value_zat: w.2 + w.6,
+                count: w.3 + w.7,
+            }),
+        };
+
+        // Storage snapshot from latest `utxo_cohorts` date.
+        let storage_date: Option<String> =
+            tx.query_row("SELECT MAX(date) FROM utxo_cohorts", [], |r| r.get(0))?;
+        let mut storage_buckets = Vec::new();
+        let mut long_term_zat = 0i64;
+        if let Some(ref sd) = storage_date {
+            let mut stmt = tx.prepare(
+                "SELECT cohort, total_zat, utxo_count
+                 FROM utxo_cohorts
+                 WHERE date = ?1",
+            )?;
+            let mut rows = stmt
+                .query_map(params![sd], |r| {
+                    Ok(UtxoCohortRow {
+                        date: sd.clone(),
+                        cohort: r.get(0)?,
+                        total_zat: r.get(1)?,
+                        utxo_count: r.get(2)?,
+                    })
+                })?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            rows.sort_by_key(|r| cohort_rank(&r.cohort));
+            for r in &rows {
+                if r.cohort == "1-3y" || r.cohort == "3y+" {
+                    long_term_zat += r.total_zat;
+                }
+            }
+            storage_buckets = rows;
+        }
+
+        // Direction: Ironwood-adjusted 7d and prior-7d shield/deshield volumes.
+        let flow_window = |from: &str, to: &str| -> Result<(i64, i64)> {
+            let (raw_shield, raw_deshield, iw_total, iw_shielded): (i64, i64, i64, i64) = tx
+                .query_row(
+                    "SELECT COALESCE(SUM(sprout_inflow_zat + sapling_inflow_zat + orchard_inflow_zat), 0),
+                            COALESCE(SUM(sprout_outflow_zat + sapling_outflow_zat + orchard_outflow_zat), 0),
+                            COALESCE(SUM(ironwood_inflow_zat), 0),
+                            COALESCE(SUM(ironwood_inflow_shielded_zat), 0)
+                     FROM daily_stats
+                     WHERE date >= ?1 AND date <= ?2",
+                    params![from, to],
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+                )?;
+            let iw_transparent = (iw_total - iw_shielded).max(0);
+            Ok((raw_shield + iw_transparent, (raw_deshield - iw_shielded).max(0)))
+        };
+        let (shield_7d, deshield_7d) = flow_window(&day_str(6), &day_str(0))?;
+        let (shield_prior_7d, deshield_prior_7d) = flow_window(&day_str(13), &day_str(7))?;
+
+        // Period-bucketed time series from `activity_daily_rollup`.
+        let mut periods: BTreeMap<String, (i64, i64, i64)> = BTreeMap::new();
+        {
+            let mut stmt = tx.prepare(
+                "SELECT date, exchange_shaped_zat, shielded_savings_zat,
+                        shielded_fast_hop_zat, ordinary_transparent_zat
+                 FROM activity_daily_rollup
+                 ORDER BY date ASC",
+            )?;
+            let mut rows = stmt.query([])?;
+            while let Some(r) = rows.next()? {
+                let date: String = r.get(0)?;
+                let exch: i64 = r.get(1)?;
+                let sav: i64 = r.get(2)?;
+                let fast: i64 = r.get(3)?;
+                let ord: i64 = r.get(4)?;
+                let key = activity_period_key(&date, norm_window);
+                let e = periods.entry(key).or_insert((0, 0, 0));
+                e.0 += exch;
+                e.1 += sav;
+                e.2 += fast + ord;
+            }
+        }
+
+        tx.commit()?;
+
+        let daily_series = periods
+            .into_iter()
+            .map(|(date, (exch, sav, trans))| ActivitySeriesPoint {
+                date,
+                exchanges_zat: exch,
+                shielded_savings_zat: sav,
+                transient_transparent_zat: trans,
+            })
+            .collect();
+
+        let activity_backfill_pct = match (activity_cursor, chain_height) {
+            (Some(c), Some(h)) if h > 0 => (c as f64 / h as f64 * 100.0).clamp(0.0, 100.0),
+            _ => 0.0,
+        };
+
+        Ok(ActivityReport {
+            as_of: as_of_date.format("%Y-%m-%d").to_string(),
+            window: norm_window.to_string(),
+            backfill: ActivityBackfillInfo {
+                activity_cursor,
+                chain_height,
+                activity_backfill_pct,
+                earliest_classified_date: earliest_date,
+                latest_classified_date: latest_date,
+            },
+            buckets,
+            daily_series,
+            storage: ActivityStorageSummary {
+                date: storage_date,
+                buckets: storage_buckets,
+                long_term_zat,
+            },
+            direction: ActivityDirectionSummary {
+                shield_zat_7d: shield_7d,
+                deshield_zat_7d: deshield_7d,
+                net_shield_zat_7d: shield_7d - deshield_7d,
+                shield_zat_prior_7d: shield_prior_7d,
+                deshield_zat_prior_7d: deshield_prior_7d,
+                net_shield_zat_prior_7d: shield_prior_7d - deshield_prior_7d,
+            },
+        })
+    }
+
+    // -----------------------------------------------------------------------
+    // Largest Wallets & Address Cache
+    // -----------------------------------------------------------------------
+
+    /// Fetch the top `limit` live transparent UTXOs ordered by `value_zat DESC`.
+    pub fn top_utxos(&self, limit: usize) -> Result<Vec<(String, u32, i64)>> {
+        let conn = self.readers.lock_recover();
+        let mut stmt = conn.prepare(
+            "SELECT txid, vout_idx, value_zat
+             FROM utxo_set
+             ORDER BY value_zat DESC, txid ASC, vout_idx ASC
+             LIMIT ?1",
+        )?;
+        let rows = stmt
+            .query_map(params![limit as i64], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, i64>(1)? as u32,
+                    r.get::<_, i64>(2)?,
+                ))
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        Ok(rows)
+    }
+
+    /// Batch-lookup cached `(txid, vout_idx) -> (address, script_type)` rows
+    /// in chunks of 500 from `resolved_wallet_addr_cache`.
+    pub fn get_cached_wallet_addrs(
+        &self,
+        txids: &[String],
+    ) -> Result<HashMap<(String, u32), (String, String)>> {
+        let mut out = HashMap::new();
+        if txids.is_empty() {
+            return Ok(out);
+        }
+        let conn = self.readers.lock_recover();
+        for chunk in txids.chunks(500) {
+            let placeholders = (1..=chunk.len())
+                .map(|i| format!("?{i}"))
+                .collect::<Vec<_>>()
+                .join(", ");
+            let sql = format!(
+                "SELECT txid, vout_idx, address, script_type
+                 FROM resolved_wallet_addr_cache
+                 WHERE txid IN ({placeholders})"
+            );
+            let params_refs: Vec<&dyn ToSql> = chunk.iter().map(|s| s as &dyn ToSql).collect();
+            let mut stmt = conn.prepare(&sql)?;
+            let mut rows = stmt.query(params_refs.as_slice())?;
+            while let Some(r) = rows.next()? {
+                let txid: String = r.get(0)?;
+                let vout: i64 = r.get(1)?;
+                let addr: String = r.get(2)?;
+                let st: String = r.get(3)?;
+                out.insert((txid, vout as u32), (addr, st));
+            }
+        }
+        Ok(out)
+    }
+
+    /// Batch-insert `(txid, vout_idx, address, script_type)` entries into
+    /// `resolved_wallet_addr_cache`.
+    pub fn put_cached_wallet_addrs(&self, entries: &[(String, u32, String, String)]) -> Result<()> {
+        if entries.is_empty() {
+            return Ok(());
+        }
+        let mut conn = self.lock_writer();
+        let tx = conn.transaction()?;
+        {
+            let mut stmt = tx.prepare_cached(
+                "INSERT OR IGNORE INTO resolved_wallet_addr_cache
+                 (txid, vout_idx, address, script_type)
+                 VALUES (?1, ?2, ?3, ?4)",
+            )?;
+            for (txid, vout_idx, address, script_type) in entries {
+                stmt.execute(params![txid, *vout_idx as i64, address, script_type])?;
+            }
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Atomically replace the `largest_wallets` snapshot table.
+    pub fn replace_largest_wallets(&self, rows: &[LargestWalletRow]) -> Result<()> {
+        let mut conn = self.lock_writer();
+        let tx = conn.transaction()?;
+        tx.execute("DELETE FROM largest_wallets", [])?;
+        {
+            let mut ins = tx.prepare_cached(
+                "INSERT INTO largest_wallets
+                 (address, script_type, balance_zat, utxo_count, updated_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5)",
+            )?;
+            for r in rows {
+                ins.execute(params![
+                    &r.address,
+                    &r.script_type,
+                    r.balance_zat,
+                    r.utxo_count,
+                    &r.updated_at,
+                ])?;
+            }
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Load the top `limit` entries from `largest_wallets`, ordered by
+    /// `balance_zat DESC, address ASC`.
+    pub fn load_largest_wallets(&self, limit: usize) -> Result<LargestWalletsReport> {
+        let conn = self.readers.lock_recover();
+        let mut stmt = conn.prepare(
+            "SELECT address, script_type, balance_zat, utxo_count, updated_at
+             FROM largest_wallets
+             ORDER BY balance_zat DESC, address ASC
+             LIMIT ?1",
+        )?;
+        let wallets = stmt
+            .query_map(params![limit as i64], |r| {
+                Ok(LargestWalletRow {
+                    address: r.get(0)?,
+                    script_type: r.get(1)?,
+                    balance_zat: r.get(2)?,
+                    utxo_count: r.get(3)?,
+                    updated_at: r.get(4)?,
+                })
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        let total_tracked_zat: i64 = wallets
+            .iter()
+            .map(|w| w.balance_zat as i128)
+            .sum::<i128>()
+            .clamp(i64::MIN as i128, i64::MAX as i128) as i64;
+        let updated_at = wallets.first().map(|w| w.updated_at.clone());
+        Ok(LargestWalletsReport {
+            total_tracked_zat,
+            wallet_count: wallets.len(),
+            updated_at,
+            wallets,
+        })
+    }
+
+    // -----------------------------------------------------------------------
+    // UTXO P&L Cohorts
+    // -----------------------------------------------------------------------
+
+    /// Rebuild `utxo_pnl_cohorts` by joining live `utxo_set` against
+    /// `block_stats` on `height` and grouping by creation block UTC date.
+    /// Returns the number of creation-date cohorts stored.
+    pub fn rebuild_pnl_cohorts(&self) -> Result<usize> {
+        let mut conn = self.lock_writer();
+        let tx = conn.transaction()?;
+        tx.execute("DELETE FROM utxo_pnl_cohorts", [])?;
+        tx.execute(
+            "INSERT INTO utxo_pnl_cohorts (date, value_zat, utxo_count)
+             SELECT date(b.time, 'unixepoch'), SUM(u.value_zat), COUNT(*)
+             FROM utxo_set u
+             JOIN block_stats b ON b.height = u.height
+             GROUP BY 1",
+            [],
+        )?;
+        let count: i64 = tx.query_row("SELECT COUNT(*) FROM utxo_pnl_cohorts", [], |r| r.get(0))?;
+        tx.commit()?;
+        Ok(count as usize)
+    }
+
+    /// Read all transparent UTXO creation-date P&L cohorts ordered by `date ASC`.
+    pub fn get_utxo_pnl_cohorts(&self) -> Result<Vec<UtxoPnlCohortInput>> {
+        let conn = self.readers.lock_recover();
+        let mut stmt = conn.prepare(
+            "SELECT date, value_zat, utxo_count
+             FROM utxo_pnl_cohorts
+             ORDER BY date ASC",
+        )?;
+        let rows = stmt
+            .query_map([], |r| {
+                Ok(UtxoPnlCohortInput {
+                    date: r.get(0)?,
+                    value_zat: r.get(1)?,
+                    utxo_count: r.get(2)?,
+                })
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        Ok(rows)
+    }
+
+    // -----------------------------------------------------------------------
+    // Privacy, Block Pace, Forensics & News
+    // -----------------------------------------------------------------------
+
+    /// Compute the post-NU7 24-hour block arrival pace from `block_stats`
+    /// timestamps in `(tip_time - 86_400, tip_time]` at heights `>= NU7_HEIGHT`.
+    pub fn get_block_pace_24h(&self) -> Result<Option<BlockPace>> {
+        let conn = self.readers.lock_recover();
+        let tip_time: Option<i64> = conn
+            .query_row(
+                "SELECT time FROM block_stats ORDER BY height DESC LIMIT 1",
+                [],
+                |r| r.get(0),
+            )
+            .optional()?;
+        let Some(tip_time) = tip_time else {
+            return Ok(None);
+        };
+        let mut stmt = conn.prepare(
+            "SELECT time FROM block_stats
+             WHERE time > ?1 AND time <= ?2 AND height >= ?3
+             ORDER BY height ASC",
+        )?;
+        let times = stmt
+            .query_map(params![tip_time - 86_400, tip_time, NU7_HEIGHT], |r| {
+                r.get::<_, i64>(0)
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        Ok(compute_block_pace(&times))
+    }
+
+    /// Assemble [`OrchardForensicsParams`] from `pool_transfers`, `block_stats`,
+    /// and `daily_stats` inside a single read transaction and build the full
+    /// [`OrchardForensicsReport`] matching `/api/inflation`.
+    pub fn load_orchard_forensics(&self) -> Result<OrchardForensicsReport> {
+        let conn = self.readers.lock_recover();
+        let tx = conn.unchecked_transaction()?;
+
+        let mut bal_map: HashMap<String, i64> = HashMap::new();
+        {
+            let mut stmt = tx.prepare(
+                "SELECT date, end_orchard_zat
+                 FROM daily_stats
+                 WHERE end_orchard_zat IS NOT NULL AND end_orchard_zat <> 0",
+            )?;
+            let mut rows = stmt.query([])?;
+            while let Some(r) = rows.next()? {
+                bal_map.insert(r.get(0)?, r.get(1)?);
+            }
+        }
+
+        let daily: Vec<OrchardDayFlowInput> = {
+            let mut stmt = tx.prepare(
+                "SELECT date(b.time, 'unixepoch') AS d,
+                        SUM(CASE WHEN t.from_pool = 'transparent' AND t.to_pool = 'orchard' THEN t.amount_zat ELSE 0 END),
+                        SUM(CASE WHEN t.from_pool = 'orchard' AND t.to_pool = 'transparent' THEN t.amount_zat ELSE 0 END),
+                        SUM(CASE WHEN t.to_pool = 'orchard' THEN t.amount_zat ELSE 0 END),
+                        SUM(CASE WHEN t.from_pool = 'orchard' THEN t.amount_zat ELSE 0 END)
+                 FROM pool_transfers t
+                 JOIN block_stats b ON b.height = t.height
+                 WHERE t.from_pool = 'orchard' OR t.to_pool = 'orchard'
+                 GROUP BY d
+                 ORDER BY d ASC",
+            )?;
+            stmt.query_map([], |r| {
+                let date: String = r.get(0)?;
+                let end_orchard_zat = bal_map.get(&date).copied().unwrap_or(0);
+                Ok(OrchardDayFlowInput {
+                    date,
+                    transparent_in_zat: r.get(1)?,
+                    transparent_out_zat: r.get(2)?,
+                    all_in_zat: r.get(3)?,
+                    all_out_zat: r.get(4)?,
+                    end_orchard_zat,
+                })
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?
+        };
+
+        let mut raw_all_in: i128 = 0;
+        let mut raw_all_out: i128 = 0;
+        let mut raw_tot_shield: i128 = 0;
+        let mut raw_tot_deshield: i128 = 0;
+        {
+            let mut stmt = tx.prepare(
+                "SELECT from_pool, to_pool, amount_zat
+                 FROM pool_transfers
+                 WHERE from_pool = 'orchard' OR to_pool = 'orchard'",
+            )?;
+            let mut rows = stmt.query([])?;
+            while let Some(r) = rows.next()? {
+                let fp: String = r.get(0)?;
+                let tp: String = r.get(1)?;
+                let amt: i64 = r.get(2)?;
+                let a = amt as i128;
+                if tp == "orchard" {
+                    raw_all_in += a;
+                    if fp == "transparent" {
+                        raw_tot_shield += a;
+                    }
+                }
+                if fp == "orchard" {
+                    raw_all_out += a;
+                    if tp == "transparent" {
+                        raw_tot_deshield += a;
+                    }
+                }
+            }
+        }
+        let clamp_i64 = |v: i128| v.clamp(i64::MIN as i128, i64::MAX as i128) as i64;
+        let raw_all_in_zat = clamp_i64(raw_all_in);
+        let raw_all_out_zat = clamp_i64(raw_all_out);
+        let raw_tot_shield_zat = clamp_i64(raw_tot_shield);
+        let raw_tot_deshield_zat = clamp_i64(raw_tot_deshield);
+
+        let latest_orchard_zat: i64 = tx
+            .query_row(
+                "SELECT end_orchard_zat FROM block_stats
+                 WHERE end_orchard_zat IS NOT NULL
+                 ORDER BY height DESC
+                 LIMIT 1",
+                [],
+                |r| r.get(0),
+            )
+            .optional()?
+            .unwrap_or(0);
+
+        let orchard_deshield_amounts_zat: Vec<i64> = {
+            let mut stmt = tx.prepare(
+                "SELECT amount_zat FROM pool_transfers
+                 WHERE from_pool = 'orchard'
+                   AND to_pool = 'transparent'
+                   AND amount_zat >= ?1",
+            )?;
+            stmt.query_map(params![FEE_THRESHOLD_ZAT], |r| r.get(0))?
+                .collect::<rusqlite::Result<Vec<_>>>()?
+        };
+
+        let q_disc = |sql: &str| -> Result<i64> {
+            Ok(tx
+                .query_row(sql, params![ORCHARD_DISCLOSURE_DATE], |r| {
+                    r.get::<_, Option<i64>>(0)
+                })
+                .optional()?
+                .flatten()
+                .unwrap_or(0))
+        };
+
+        let bal_at_disclosure_zat = q_disc(
+            "SELECT end_orchard_zat FROM daily_stats
+             WHERE date <= ?1 AND end_orchard_zat > 0
+             ORDER BY date DESC LIMIT 1",
+        )?;
+        let deshield_since_zat = q_disc(
+            "SELECT COALESCE(SUM(t.amount_zat), 0)
+             FROM pool_transfers t
+             JOIN block_stats b ON b.height = t.height
+             WHERE t.from_pool = 'orchard'
+               AND t.to_pool = 'transparent'
+               AND date(b.time, 'unixepoch') >= ?1",
+        )?;
+        let migrate_since_zat = q_disc(
+            "SELECT COALESCE(SUM(t.amount_zat), 0)
+             FROM pool_transfers t
+             JOIN block_stats b ON b.height = t.height
+             WHERE t.from_pool = 'orchard'
+               AND t.to_pool <> 'transparent'
+               AND date(b.time, 'unixepoch') >= ?1",
+        )?;
+        let post_disclosure_days = q_disc(
+            "SELECT COUNT(DISTINCT date(b.time, 'unixepoch'))
+             FROM block_stats b
+             WHERE date(b.time, 'unixepoch') >= ?1",
+        )?
+        .max(1);
+        let pre_disclosure_365d_deshield_zat = q_disc(
+            "SELECT COALESCE(SUM(t.amount_zat), 0)
+             FROM pool_transfers t
+             JOIN block_stats b ON b.height = t.height
+             WHERE t.from_pool = 'orchard'
+               AND t.to_pool = 'transparent'
+               AND date(b.time, 'unixepoch') >= date(?1, '-365 day')
+               AND date(b.time, 'unixepoch') < ?1",
+        )?;
+
+        tx.commit()?;
+
+        Ok(build_orchard_forensics(&OrchardForensicsParams {
+            daily,
+            raw_all_in_zat,
+            raw_all_out_zat,
+            raw_tot_shield_zat,
+            raw_tot_deshield_zat,
+            latest_orchard_zat,
+            orchard_deshield_amounts_zat,
+            bal_at_disclosure_zat,
+            deshield_since_zat,
+            migrate_since_zat,
+            post_disclosure_days,
+            pre_disclosure_365d_deshield_zat,
+        }))
+    }
+
+    /// Fetch `(direction, amount_zat)` flows from `block_flows` at heights
+    /// `>= cutoff_height` for building the 4-sig-fig `amount_usage` index.
+    pub fn get_flows_for_amount_usage(
+        &self,
+        cutoff_height: i64,
+    ) -> Result<Vec<(FlowDirection, i64)>> {
+        let conn = self.readers.lock_recover();
+        let mut stmt = conn.prepare(
+            "SELECT direction, amount_zat
+             FROM block_flows
+             WHERE height >= ?1 AND amount_zat > 0",
+        )?;
+        let mut rows = stmt.query(params![cutoff_height])?;
+        let mut out = Vec::new();
+        while let Some(r) = rows.next()? {
+            let dir_str: String = r.get(0)?;
+            let amt: i64 = r.get(1)?;
+            let dir = FlowDirection::parse(&dir_str)
+                .ok_or_else(|| anyhow!("unknown flow direction in block_flows: {dir_str}"))?;
+            out.push((dir, amt));
+        }
+        Ok(out)
+    }
+
+    /// Atomically replace the `amount_usage` index table.
+    pub fn replace_amount_usage(&self, rows: &[AmountUsageRow]) -> Result<()> {
+        let mut conn = self.lock_writer();
+        let tx = conn.transaction()?;
+        tx.execute("DELETE FROM amount_usage", [])?;
+        {
+            let mut ins = tx.prepare_cached(
+                "INSERT INTO amount_usage (rounded_zat, shield_count, deshield_count)
+                 VALUES (?1, ?2, ?3)",
+            )?;
+            for r in rows {
+                ins.execute(params![r.rounded_zat, r.shield_count, r.deshield_count])?;
+            }
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Read all rows from `amount_usage`, ordered by `rounded_zat ASC`.
+    pub fn get_amount_usage(&self) -> Result<Vec<AmountUsageRow>> {
+        let conn = self.readers.lock_recover();
+        let mut stmt = conn.prepare(
+            "SELECT rounded_zat, shield_count, deshield_count
+             FROM amount_usage
+             ORDER BY rounded_zat ASC",
+        )?;
+        let rows = stmt
+            .query_map([], |r| {
+                Ok(AmountUsageRow {
+                    rounded_zat: r.get(0)?,
+                    shield_count: r.get(1)?,
+                    deshield_count: r.get(2)?,
+                })
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        Ok(rows)
+    }
+
+    /// Stream `block_flows` and `ironwood_tx_flows JOIN block_stats` in O(1)
+    /// memory into the 21 canonical round privacy-suggestion counters and fetch
+    /// only the newest `recent_limit` shield (including Ironwood) and deshield
+    /// flows.
+    pub fn load_privacy_suggestions(&self, recent_limit: usize) -> Result<PrivacySuggestionsReport> {
+        let conn = self.readers.lock_recover();
+        let tx = conn.unchecked_transaction()?;
+
+        let cands = privacy_candidates();
+        let mut shield_counts = vec![0i64; cands.len()];
+        let mut deshield_counts = vec![0i64; cands.len()];
+        let mut shield_total = 0i64;
+        let mut deshield_total = 0i64;
+
+        {
+            let mut stmt = tx.prepare(
+                "SELECT direction, amount_zat FROM block_flows WHERE amount_zat > 0",
+            )?;
+            let mut rows = stmt.query([])?;
+            while let Some(r) = rows.next()? {
+                let dir_str: String = r.get(0)?;
+                let amount_zat: i64 = r.get(1)?;
+                let dir = FlowDirection::parse(&dir_str)
+                    .ok_or_else(|| anyhow!("unknown flow direction in block_flows: {dir_str}"))?;
+                let amt = zat_to_zec(amount_zat);
+                if (SUGGEST_MIN_ZEC..=SUGGEST_MAX_ZEC).contains(&amt) {
+                    let idx = nearest_candidate(&cands, amt);
+                    match dir {
+                        FlowDirection::Shield => {
+                            shield_counts[idx] += 1;
+                            shield_total += 1;
+                        }
+                        FlowDirection::Deshield => {
+                            deshield_counts[idx] += 1;
+                            deshield_total += 1;
+                        }
+                    }
+                }
+            }
+        }
+
+        // Stream Ironwood shield inflows (joined with block_stats).
+        {
+            let mut stmt = tx.prepare(
+                "SELECT f.inflow_zat
+                 FROM ironwood_tx_flows f
+                 JOIN block_stats b ON b.height = f.height
+                 WHERE f.inflow_zat > 0",
+            )?;
+            let mut rows = stmt.query([])?;
+            while let Some(r) = rows.next()? {
+                let amount_zat: i64 = r.get(0)?;
+                let amt = zat_to_zec(amount_zat);
+                if (SUGGEST_MIN_ZEC..=SUGGEST_MAX_ZEC).contains(&amt) {
+                    let idx = nearest_candidate(&cands, amt);
+                    shield_counts[idx] += 1;
+                    shield_total += 1;
+                }
+            }
+        }
+
+        let to_recent = |height: i64, time: i64, amount_zat: i64| -> RecentPrivacyFlow {
+            let amount = zat_to_zec(amount_zat);
+            let round = if (SUGGEST_MIN_ZEC..=SUGGEST_MAX_ZEC).contains(&amount) {
+                Some(cands[nearest_candidate(&cands, amount)])
+            } else {
+                None
+            };
+            RecentPrivacyFlow {
+                height,
+                time,
+                amount,
+                round,
+            }
+        };
+
+        let mut recent_shield = Vec::new();
+        let mut recent_deshield = Vec::new();
+        if recent_limit > 0 {
+            {
+                let mut stmt = tx.prepare(
+                    "SELECT height, time, amount_zat FROM (
+                         SELECT f.height AS height, b.time AS time, f.amount_zat AS amount_zat
+                         FROM block_flows f
+                         JOIN block_stats b ON b.height = f.height
+                         WHERE f.direction = 'shield' AND f.amount_zat > 0
+                         UNION ALL
+                         SELECT f.height AS height, b.time AS time, f.inflow_zat AS amount_zat
+                         FROM ironwood_tx_flows f
+                         JOIN block_stats b ON b.height = f.height
+                         WHERE f.inflow_zat > 0
+                     )
+                     ORDER BY height DESC, time DESC
+                     LIMIT ?1",
+                )?;
+                let mut rows = stmt.query(params![recent_limit as i64])?;
+                while let Some(r) = rows.next()? {
+                    recent_shield.push(to_recent(r.get(0)?, r.get(1)?, r.get(2)?));
+                }
+            }
+
+            {
+                let mut stmt = tx.prepare(
+                    "SELECT f.height, b.time, f.amount_zat
+                     FROM block_flows f
+                     JOIN block_stats b ON b.height = f.height
+                     WHERE f.direction = 'deshield' AND f.amount_zat > 0
+                     ORDER BY f.height DESC, b.time DESC
+                     LIMIT ?1",
+                )?;
+                let mut rows = stmt.query(params![recent_limit as i64])?;
+                while let Some(r) = rows.next()? {
+                    recent_deshield.push(to_recent(r.get(0)?, r.get(1)?, r.get(2)?));
+                }
+            }
+        }
+
+        tx.commit()?;
+
+        Ok(finalize_privacy_suggestions(
+            &cands,
+            &shield_counts,
+            &deshield_counts,
+            shield_total,
+            deshield_total,
+            recent_shield,
+            recent_deshield,
+        ))
+    }
+
+    /// Fetch every positive `(height, time, pool, direction, amount_zat)` flow
+    /// joined with `block_stats.time`, ordered by `time ASC, height ASC`.
+    pub fn get_all_flows_with_time(&self) -> Result<Vec<TimedFlowRow>> {
+        let conn = self.readers.lock_recover();
+        let mut stmt = conn.prepare(
+            "SELECT f.height, b.time, f.pool, f.direction, f.amount_zat
+             FROM block_flows f
+             JOIN block_stats b ON b.height = f.height
+             WHERE f.amount_zat > 0
+             ORDER BY b.time ASC, f.height ASC",
+        )?;
+        let mut rows = stmt.query([])?;
+        let mut out = Vec::new();
+        while let Some(r) = rows.next()? {
+            let pool_str: String = r.get(2)?;
+            let dir_str: String = r.get(3)?;
+            let dir = FlowDirection::parse(&dir_str)
+                .ok_or_else(|| anyhow!("unknown flow direction in block_flows: {dir_str}"))?;
+            out.push((r.get(0)?, r.get(1)?, parse_pool(&pool_str)?, dir, r.get(4)?));
+        }
+        Ok(out)
+    }
+
+    /// Atomically replace the `wall_of_shame` table with ranked incidents.
+    pub fn replace_wall_of_shame(&self, incidents: &[ShameIncident]) -> Result<()> {
+        let mut conn = self.lock_writer();
+        let tx = conn.transaction()?;
+        tx.execute("DELETE FROM wall_of_shame", [])?;
+        {
+            let mut ins = tx.prepare_cached(
+                "INSERT INTO wall_of_shame (
+                    shield_height, shield_time, shield_pool,
+                    deshield_height, deshield_time, deshield_pool,
+                    amount_zat, deshield_zat, shield_usd, deshield_usd,
+                    mode, match_pct, gap_seconds
+                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)",
+            )?;
+            for inc in incidents {
+                ins.execute(params![
+                    inc.shield_height,
+                    inc.shield_time,
+                    inc.shield_pool.as_str(),
+                    inc.deshield_height,
+                    inc.deshield_time,
+                    inc.deshield_pool.as_str(),
+                    inc.amount_zat,
+                    inc.deshield_zat,
+                    inc.shield_usd,
+                    inc.deshield_usd,
+                    &inc.mode,
+                    inc.match_pct,
+                    inc.gap_seconds,
+                ])?;
+            }
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Read up to `limit` incidents from `wall_of_shame` ordered newest first
+    /// (`shield_time DESC, id ASC`).
+    pub fn get_wall_of_shame(&self, limit: usize) -> Result<Vec<ShameIncident>> {
+        let conn = self.readers.lock_recover();
+        let mut stmt = conn.prepare(
+            "SELECT shield_height, shield_time, shield_pool,
+                    deshield_height, deshield_time, deshield_pool,
+                    amount_zat, deshield_zat, shield_usd, deshield_usd,
+                    mode, match_pct, gap_seconds
+             FROM wall_of_shame
+             ORDER BY shield_time DESC, id ASC
+             LIMIT ?1",
+        )?;
+        let mut rows = stmt.query(params![limit as i64])?;
+        let mut out = Vec::new();
+        while let Some(r) = rows.next()? {
+            let sp_str: String = r.get(2)?;
+            let dp_str: String = r.get(5)?;
+            out.push(ShameIncident {
+                shield_height: r.get(0)?,
+                shield_time: r.get(1)?,
+                shield_pool: parse_pool(&sp_str)?,
+                deshield_height: r.get(3)?,
+                deshield_time: r.get(4)?,
+                deshield_pool: parse_pool(&dp_str)?,
+                amount_zat: r.get(6)?,
+                deshield_zat: r.get(7)?,
+                shield_usd: r.get(8)?,
+                deshield_usd: r.get(9)?,
+                mode: r.get(10)?,
+                match_pct: r.get(11)?,
+                gap_seconds: r.get(12)?,
+            });
+        }
+        Ok(out)
+    }
+
+    /// Atomically replace the `news_events` table.
+    pub fn replace_news_events(&self, events: &[NewsEvent]) -> Result<()> {
+        let mut conn = self.lock_writer();
+        let tx = conn.transaction()?;
+        tx.execute("DELETE FROM news_events", [])?;
+        {
+            let mut ins = tx.prepare_cached(
+                "INSERT OR REPLACE INTO news_events (
+                    date, event_type, theme, severity, importance,
+                    headline, body, chart_id, metric_value, z_score
+                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+            )?;
+            for ev in events {
+                ins.execute(params![
+                    &ev.date,
+                    &ev.event_type,
+                    &ev.theme,
+                    &ev.severity,
+                    ev.importance,
+                    &ev.headline,
+                    &ev.body,
+                    &ev.chart_id,
+                    ev.metric_value,
+                    ev.z_score,
+                ])?;
+            }
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Query `news_events` optionally filtered by `theme`, ordered newest and
+    /// most important first (`date DESC, importance DESC`).
+    pub fn get_news_events(
+        &self,
+        theme: Option<&str>,
+        limit: usize,
+    ) -> Result<Vec<NewsEvent>> {
+        let conn = self.readers.lock_recover();
+        let mut out = Vec::new();
+        let map_row = |r: &Row<'_>| -> rusqlite::Result<NewsEvent> {
+            Ok(NewsEvent {
+                date: r.get(0)?,
+                event_type: r.get(1)?,
+                theme: r.get(2)?,
+                severity: r.get(3)?,
+                importance: r.get(4)?,
+                headline: r.get(5)?,
+                body: r.get(6)?,
+                chart_id: r.get(7)?,
+                metric_value: r.get(8)?,
+                z_score: r.get(9)?,
+            })
+        };
+        if let Some(th) = theme {
+            let mut stmt = conn.prepare(
+                "SELECT date, event_type, theme, severity, importance,
+                        headline, body, chart_id, metric_value, z_score
+                 FROM news_events
+                 WHERE theme = ?1
+                 ORDER BY date DESC, importance DESC
+                 LIMIT ?2",
+            )?;
+            for r in stmt.query_map(params![th, limit as i64], map_row)? {
+                out.push(r?);
+            }
+        } else {
+            let mut stmt = conn.prepare(
+                "SELECT date, event_type, theme, severity, importance,
+                        headline, body, chart_id, metric_value, z_score
+                 FROM news_events
+                 ORDER BY date DESC, importance DESC
+                 LIMIT ?1",
+            )?;
+            for r in stmt.query_map(params![limit as i64], map_row)? {
+                out.push(r?);
+            }
+        }
+        Ok(out)
+    }
+
+    /// Return the largest shielded-to-shielded cross-pool migration
+    /// `(from_pool, to_pool, amount_zat)` for each UTC date.
+    pub fn get_largest_daily_cross_pool_migrations(
+        &self,
+    ) -> Result<HashMap<String, (Pool, Pool, i64)>> {
+        let conn = self.readers.lock_recover();
+        let mut stmt = conn.prepare(
+            "SELECT date(b.time, 'unixepoch') AS d,
+                    t.from_pool, t.to_pool, SUM(t.amount_zat) AS amt
+             FROM pool_transfers t
+             JOIN block_stats b ON b.height = t.height
+             WHERE t.from_pool <> 'transparent'
+               AND t.to_pool <> 'transparent'
+               AND t.from_pool <> t.to_pool
+             GROUP BY d, t.from_pool, t.to_pool",
+        )?;
+        let mut rows = stmt.query([])?;
+        let mut best: HashMap<String, (Pool, Pool, i64)> = HashMap::new();
+        while let Some(r) = rows.next()? {
+            let date: String = r.get(0)?;
+            let from_pool = parse_pool(&r.get::<_, String>(1)?)?;
+            let to_pool = parse_pool(&r.get::<_, String>(2)?)?;
+            let amt: i64 = r.get(3)?;
+            if amt <= 0 {
+                continue;
+            }
+            match best.get(&date) {
+                Some(&(_, _, cur)) if cur >= amt => {}
+                _ => {
+                    best.insert(date, (from_pool, to_pool, amt));
+                }
+            }
+        }
+        Ok(best)
+    }
+
+    // -----------------------------------------------------------------------
+    // Arbitrary Address Balance Watch
+    // -----------------------------------------------------------------------
+
+    /// Idempotently apply one chunk of decoded address transactions: writes
+    /// all outputs first, then marks matching spends, so same-chunk spends of
+    /// same-chunk outputs are always matched.
+    pub fn apply_addr_watch_chunk(
+        &self,
+        address: &str,
+        txs: &[AddrWatchTxDelta],
+    ) -> Result<()> {
+        let mut conn = self.lock_writer();
+        let tx = conn.transaction()?;
+        {
+            let mut ins = tx.prepare_cached(
+                "INSERT OR IGNORE INTO addr_watch_outputs
+                 (txid, vout, address, value_zat, height, time)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+            )?;
+            for t in txs {
+                for &(vout, val) in &t.outputs {
+                    ins.execute(params![
+                        &t.txid,
+                        vout as i64,
+                        address,
+                        val,
+                        t.height,
+                        t.time,
+                    ])?;
+                }
+            }
+
+            let mut upd = tx.prepare_cached(
+                "UPDATE addr_watch_outputs
+                 SET spent_height = ?1, spent_time = ?2
+                 WHERE txid = ?3 AND vout = ?4 AND address = ?5",
+            )?;
+            for t in txs {
+                for (prev_txid, prev_vout) in &t.spends {
+                    upd.execute(params![
+                        t.height,
+                        t.time,
+                        prev_txid,
+                        *prev_vout as i64,
+                        address,
+                    ])?;
+                }
+            }
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Execute a final spend-update pass across `addr_watch_outputs` for
+    /// `(spend_height, spend_time, prev_txid, prev_vout)` entries collected
+    /// across multiple chunks so out-of-order / cross-chunk spends always
+    /// resolve once all outputs have been inserted.
+    pub fn apply_addr_watch_spends(
+        &self,
+        address: &str,
+        spends: &[(i64, i64, String, u32)],
+    ) -> Result<()> {
+        if spends.is_empty() {
+            return Ok(());
+        }
+        let mut conn = self.lock_writer();
+        let tx = conn.transaction()?;
+        {
+            let mut upd = tx.prepare_cached(
+                "UPDATE addr_watch_outputs
+                 SET spent_height = ?1, spent_time = ?2
+                 WHERE txid = ?3 AND vout = ?4 AND address = ?5",
+            )?;
+            for (spend_height, spend_time, prev_txid, prev_vout) in spends {
+                upd.execute(params![
+                    spend_height,
+                    spend_time,
+                    prev_txid,
+                    *prev_vout as i64,
+                    address,
+                ])?;
+            }
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Upsert replay progress for `address`, preserving prior `matches_node`
+    /// verification status when the current pass passes `None`.
+    pub fn update_addr_watch_progress(
+        &self,
+        address: &str,
+        scanned_to: i64,
+        matches_node: Option<bool>,
+    ) -> Result<()> {
+        let conn = self.lock_writer();
+        let now = Utc::now().to_rfc3339();
+        let matches_int = matches_node.map(i64::from);
+        conn.execute(
+            "INSERT INTO addr_watch_progress (address, scanned_to, updated_at, matches_node)
+             VALUES (?1, ?2, ?3, ?4)
+             ON CONFLICT(address) DO UPDATE SET
+                 scanned_to = excluded.scanned_to,
+                 updated_at = excluded.updated_at,
+                 matches_node = COALESCE(excluded.matches_node, addr_watch_progress.matches_node)",
+            params![address, scanned_to, now, matches_int],
+        )?;
+        Ok(())
+    }
+
+    /// Read stored replay progress for `address`.
+    pub fn get_addr_watch_progress(&self, address: &str) -> Result<Option<AddrWatchProgress>> {
+        let conn = self.readers.lock_recover();
+        conn.query_row(
+            "SELECT address, scanned_to, updated_at, matches_node
+             FROM addr_watch_progress
+             WHERE address = ?1",
+            params![address],
+            |r| {
+                let m: Option<i64> = r.get(3)?;
+                Ok(AddrWatchProgress {
+                    address: r.get(0)?,
+                    scanned_to: r.get(1)?,
+                    updated_at: r.get(2)?,
+                    matches_node: m.map(|v| v != 0),
+                })
+            },
+        )
+        .optional()
+        .map_err(Into::into)
+    }
+
+    /// Sum currently unspent watched outputs for `address`.
+    pub fn get_addr_watch_unspent_balance(&self, address: &str) -> Result<i64> {
+        let conn = self.readers.lock_recover();
+        let bal: i64 = conn.query_row(
+            "SELECT COALESCE(SUM(value_zat), 0)
+             FROM addr_watch_outputs
+             WHERE address = ?1 AND spent_height IS NULL",
+            params![address],
+            |r| r.get(0),
+        )?;
+        Ok(bal)
+    }
+
+    /// Load the complete daily balance series and verification summary for
+    /// `address` from `addr_watch_outputs` and `addr_watch_progress`.
+    pub fn load_addr_watch_history(&self, address: &str) -> Result<AddrWatchSummary> {
+        let conn = self.readers.lock_recover();
+        let tx = conn.unchecked_transaction()?;
+
+        let progress: Option<(i64, Option<bool>)> = tx
+            .query_row(
+                "SELECT scanned_to, matches_node FROM addr_watch_progress WHERE address = ?1",
+                params![address],
+                |r| {
+                    let m: Option<i64> = r.get(1)?;
+                    Ok((r.get(0)?, m.map(|v| v != 0)))
+                },
+            )
+            .optional()?;
+
+        let current_balance_zat: i64 = tx.query_row(
+            "SELECT COALESCE(SUM(value_zat), 0)
+             FROM addr_watch_outputs
+             WHERE address = ?1 AND spent_height IS NULL",
+            params![address],
+            |r| r.get(0),
+        )?;
+
+        let mut by_day: BTreeMap<String, i64> = BTreeMap::new();
+        {
+            let mut stmt = tx.prepare(
+                "SELECT date(time, 'unixepoch') AS d, SUM(value_zat)
+                 FROM addr_watch_outputs
+                 WHERE address = ?1
+                 GROUP BY d",
+            )?;
+            let mut rows = stmt.query(params![address])?;
+            while let Some(r) = rows.next()? {
+                let d: String = r.get(0)?;
+                let v: i64 = r.get(1)?;
+                *by_day.entry(d).or_insert(0) += v;
+            }
+        }
+        {
+            let mut stmt = tx.prepare(
+                "SELECT date(spent_time, 'unixepoch') AS d, SUM(value_zat)
+                 FROM addr_watch_outputs
+                 WHERE address = ?1 AND spent_time IS NOT NULL
+                 GROUP BY d",
+            )?;
+            let mut rows = stmt.query(params![address])?;
+            while let Some(r) = rows.next()? {
+                let d: String = r.get(0)?;
+                let v: i64 = r.get(1)?;
+                *by_day.entry(d).or_insert(0) -= v;
+            }
+        }
+
+        tx.commit()?;
+
+        let mut running = 0i64;
+        let series = by_day
+            .into_iter()
+            .map(|(date, delta)| {
+                running += delta;
+                AddrBalanceSeriesPoint {
+                    date,
+                    balance_zat: running,
+                }
+            })
+            .collect();
+
+        let (scanned_to, matches_node) = progress.unwrap_or((0, None));
+        Ok(AddrWatchSummary {
+            address: address.to_string(),
+            scanned_to,
+            matches_node,
+            current_balance_zat,
+            series,
+        })
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -2412,6 +4745,7 @@ fn init_schema(conn: &Connection) -> Result<()> {
             PRIMARY KEY (txid, vout_idx)
         ) WITHOUT ROWID;
         CREATE INDEX IF NOT EXISTS idx_utxo_set_height ON utxo_set(height);
+        CREATE INDEX IF NOT EXISTS idx_utxo_set_value ON utxo_set(value_zat DESC);
 
         CREATE TABLE IF NOT EXISTS utxo_cohorts (
             date TEXT NOT NULL,
@@ -2476,6 +4810,205 @@ fn init_schema(conn: &Connection) -> Result<()> {
         CREATE TABLE IF NOT EXISTS dirty_dates (
             date TEXT PRIMARY KEY,
             max_height INTEGER NOT NULL DEFAULT 0
+        );
+
+        CREATE TABLE IF NOT EXISTS daily_prices (
+            date TEXT PRIMARY KEY,
+            zec_usd REAL NOT NULL,
+            source TEXT NOT NULL
+        );
+
+        CREATE TABLE IF NOT EXISTS utxo_survival_map (
+            txid_hash INTEGER NOT NULL,
+            vout INTEGER NOT NULL,
+            creation_day INTEGER NOT NULL,
+            creation_week INTEGER NOT NULL,
+            value_zat INTEGER NOT NULL,
+            PRIMARY KEY (txid_hash, vout)
+        ) WITHOUT ROWID;
+
+        CREATE TABLE IF NOT EXISTS utxo_survival_cohorts (
+            creation_week INTEGER PRIMARY KEY,
+            original_count INTEGER NOT NULL,
+            original_zat INTEGER NOT NULL,
+            surviving_count INTEGER NOT NULL,
+            surviving_zat INTEGER NOT NULL
+        );
+
+        CREATE TABLE IF NOT EXISTS utxo_cohort_survival (
+            snapshot_week TEXT NOT NULL,
+            creation_week TEXT NOT NULL,
+            original_count INTEGER NOT NULL,
+            original_zat INTEGER NOT NULL,
+            surviving_count INTEGER NOT NULL,
+            surviving_zat INTEGER NOT NULL,
+            PRIMARY KEY (snapshot_week, creation_week)
+        );
+
+        CREATE TABLE IF NOT EXISTS spend_cohorts (
+            spend_date TEXT NOT NULL,
+            creation_date TEXT NOT NULL,
+            value_zat INTEGER NOT NULL,
+            spend_count INTEGER NOT NULL,
+            shielding_value_zat INTEGER NOT NULL,
+            PRIMARY KEY (spend_date, creation_date)
+        ) WITHOUT ROWID;
+
+        CREATE TABLE IF NOT EXISTS utxo_creation_cohorts (
+            creation_date TEXT PRIMARY KEY,
+            value_zat INTEGER NOT NULL,
+            utxo_count INTEGER NOT NULL
+        ) WITHOUT ROWID;
+
+        CREATE TABLE IF NOT EXISTS utxo_depth_map (
+            txid_hash INTEGER NOT NULL,
+            vout INTEGER NOT NULL,
+            depth INTEGER NOT NULL,
+            value_zat INTEGER NOT NULL,
+            PRIMARY KEY (txid_hash, vout)
+        ) WITHOUT ROWID;
+
+        CREATE TABLE IF NOT EXISTS utxo_depth_cohorts (
+            date TEXT NOT NULL,
+            depth_bucket TEXT NOT NULL,
+            total_zat INTEGER NOT NULL,
+            utxo_count INTEGER NOT NULL,
+            PRIMARY KEY (date, depth_bucket)
+        );
+
+        CREATE TABLE IF NOT EXISTS tx_transparent_value (
+            height INTEGER NOT NULL,
+            tx_idx INTEGER NOT NULL,
+            date TEXT NOT NULL,
+            value_zat INTEGER NOT NULL,
+            t_inputs INTEGER NOT NULL,
+            t_outputs INTEGER NOT NULL,
+            shields INTEGER NOT NULL,
+            deshields INTEGER NOT NULL,
+            PRIMARY KEY (height, tx_idx)
+        );
+        CREATE INDEX IF NOT EXISTS idx_tx_transparent_value_date_val
+            ON tx_transparent_value(date, value_zat);
+
+        CREATE TABLE IF NOT EXISTS tx_value_daily (
+            date TEXT NOT NULL,
+            class TEXT NOT NULL,
+            tx_count INTEGER NOT NULL,
+            total_zat INTEGER NOT NULL,
+            min_zat INTEGER NOT NULL,
+            p10_zat INTEGER NOT NULL,
+            p25_zat INTEGER NOT NULL,
+            p50_zat INTEGER NOT NULL,
+            p75_zat INTEGER NOT NULL,
+            p90_zat INTEGER NOT NULL,
+            p95_zat INTEGER NOT NULL,
+            p99_zat INTEGER NOT NULL,
+            p999_zat INTEGER NOT NULL,
+            max_zat INTEGER NOT NULL,
+            top_value_zat INTEGER NOT NULL,
+            top_value_count INTEGER NOT NULL,
+            PRIMARY KEY (date, class)
+        );
+
+        CREATE TABLE IF NOT EXISTS tx_value_hist (
+            date TEXT NOT NULL,
+            class TEXT NOT NULL,
+            bucket INTEGER NOT NULL,
+            tx_count INTEGER NOT NULL,
+            total_zat INTEGER NOT NULL,
+            PRIMARY KEY (date, class, bucket)
+        );
+
+        CREATE TABLE IF NOT EXISTS activity_daily_rollup (
+            date TEXT PRIMARY KEY,
+            shielded_savings_zat INTEGER NOT NULL,
+            shielded_savings_count INTEGER NOT NULL,
+            shielded_fast_hop_zat INTEGER NOT NULL,
+            shielded_fast_hop_count INTEGER NOT NULL,
+            exchange_shaped_zat INTEGER NOT NULL,
+            exchange_shaped_count INTEGER NOT NULL,
+            ordinary_transparent_zat INTEGER NOT NULL,
+            ordinary_transparent_count INTEGER NOT NULL
+        );
+
+        CREATE TABLE IF NOT EXISTS largest_wallets (
+            address TEXT PRIMARY KEY,
+            script_type TEXT NOT NULL,
+            balance_zat INTEGER NOT NULL,
+            utxo_count INTEGER NOT NULL,
+            updated_at TEXT NOT NULL
+        );
+
+        CREATE TABLE IF NOT EXISTS resolved_wallet_addr_cache (
+            txid TEXT NOT NULL,
+            vout_idx INTEGER NOT NULL,
+            address TEXT NOT NULL,
+            script_type TEXT NOT NULL,
+            PRIMARY KEY (txid, vout_idx)
+        );
+
+        CREATE TABLE IF NOT EXISTS utxo_pnl_cohorts (
+            date TEXT PRIMARY KEY,
+            value_zat INTEGER NOT NULL,
+            utxo_count INTEGER NOT NULL
+        );
+
+        CREATE TABLE IF NOT EXISTS amount_usage (
+            rounded_zat INTEGER PRIMARY KEY,
+            shield_count INTEGER NOT NULL,
+            deshield_count INTEGER NOT NULL
+        );
+
+        CREATE TABLE IF NOT EXISTS wall_of_shame (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            shield_height INTEGER NOT NULL,
+            shield_time INTEGER NOT NULL,
+            shield_pool TEXT NOT NULL,
+            deshield_height INTEGER NOT NULL,
+            deshield_time INTEGER NOT NULL,
+            deshield_pool TEXT NOT NULL,
+            amount_zat INTEGER NOT NULL,
+            deshield_zat INTEGER NOT NULL,
+            shield_usd REAL,
+            deshield_usd REAL,
+            mode TEXT NOT NULL,
+            match_pct REAL NOT NULL,
+            gap_seconds INTEGER NOT NULL
+        );
+
+        CREATE TABLE IF NOT EXISTS news_events (
+            date TEXT NOT NULL,
+            event_type TEXT NOT NULL,
+            theme TEXT NOT NULL,
+            severity TEXT NOT NULL,
+            importance REAL NOT NULL,
+            headline TEXT NOT NULL,
+            body TEXT NOT NULL,
+            chart_id TEXT NOT NULL,
+            metric_value REAL NOT NULL,
+            z_score REAL NOT NULL,
+            PRIMARY KEY (date, event_type)
+        );
+
+        CREATE TABLE IF NOT EXISTS addr_watch_outputs (
+            txid TEXT NOT NULL,
+            vout INTEGER NOT NULL,
+            address TEXT NOT NULL,
+            value_zat INTEGER NOT NULL,
+            height INTEGER NOT NULL,
+            time INTEGER NOT NULL,
+            spent_height INTEGER,
+            spent_time INTEGER,
+            PRIMARY KEY (txid, vout)
+        );
+        CREATE INDEX IF NOT EXISTS idx_addr_watch_outputs_address
+            ON addr_watch_outputs(address);
+
+        CREATE TABLE IF NOT EXISTS addr_watch_progress (
+            address TEXT PRIMARY KEY,
+            scanned_to INTEGER NOT NULL,
+            updated_at TEXT NOT NULL,
+            matches_node INTEGER
         );",
     )
     .context("initializing SQLite schema")?;
@@ -2708,6 +5241,59 @@ fn cohort_rank(cohort: &str) -> usize {
         .unwrap_or(COHORT_ORDER.len())
 }
 
+fn depth_bucket_rank(bucket: &str) -> usize {
+    DEPTH_BUCKET_ORDER
+        .iter()
+        .position(|&b| b == bucket)
+        .unwrap_or(DEPTH_BUCKET_ORDER.len())
+}
+
+/// Map a positive zatoshi amount into its 20-buckets-per-decade log10
+/// `tx_value_hist` bucket index.
+pub fn tx_value_bucket(zat: i64) -> i64 {
+    ((zat.max(1) as f64).log10() * TX_VALUE_BUCKETS_PER_DECADE).floor() as i64
+}
+
+fn class_date_range_where(
+    class: Option<&str>,
+    from: Option<&str>,
+    to: Option<&str>,
+) -> (String, Vec<String>) {
+    let mut clauses = Vec::new();
+    let mut binds = Vec::new();
+    if let Some(c) = class {
+        binds.push(c.to_string());
+        clauses.push(format!("class = ?{}", binds.len()));
+    }
+    if let Some(f) = from {
+        binds.push(f.to_string());
+        clauses.push(format!("date >= ?{}", binds.len()));
+    }
+    if let Some(t) = to {
+        binds.push(t.to_string());
+        clauses.push(format!("date <= ?{}", binds.len()));
+    }
+    if clauses.is_empty() {
+        (String::new(), binds)
+    } else {
+        (format!(" WHERE {}", clauses.join(" AND ")), binds)
+    }
+}
+
+fn activity_period_key(date: &str, window: &str) -> String {
+    match window {
+        "monthly" if date.len() >= 7 => format!("{}-01", &date[..7]),
+        "weekly" => NaiveDate::parse_from_str(date, "%Y-%m-%d")
+            .map(|d| {
+                let monday =
+                    d - ChronoDuration::days(d.weekday().num_days_from_monday() as i64);
+                monday.format("%Y-%m-%d").to_string()
+            })
+            .unwrap_or_else(|_| date.to_string()),
+        _ => date.to_string(),
+    }
+}
+
 fn pct_index(n: i64, q: f64) -> i64 {
     if n <= 1 {
         return 0;
@@ -2872,6 +5458,320 @@ fn write_empty_shield_hop_row(tx: &Transaction<'_>, date: &str, class: &str) -> 
         params![date, class],
     )?;
     Ok(())
+}
+
+fn recompute_daily_fee_stats_in_tx(tx: &Transaction<'_>, dates: &[String]) -> Result<()> {
+    let mut sel = tx.prepare_cached(
+        "SELECT fee_zat FROM block_fees WHERE date = ?1 ORDER BY fee_zat ASC",
+    )?;
+    let mut del = tx.prepare_cached("DELETE FROM daily_fee_stats WHERE date = ?1")?;
+    let mut upsert = tx.prepare_cached(
+        "INSERT OR REPLACE INTO daily_fee_stats (
+            date, tx_count, total_fee_zat, mean_fee_zat,
+            min_fee_zat, p10_fee_zat, p25_fee_zat, median_fee_zat,
+            p75_fee_zat, p90_fee_zat, p99_fee_zat, max_fee_zat
+         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
+    )?;
+
+    for date in dates {
+        let sorted: Vec<i64> = sel
+            .query_map(params![date], |r| r.get(0))?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        match nearest_rank_percentiles(&sorted) {
+            None => {
+                del.execute(params![date])?;
+            }
+            Some(p) => {
+                upsert.execute(params![
+                    date,
+                    p.count as i64,
+                    p.total,
+                    p.mean,
+                    p.min,
+                    p.p10,
+                    p.p25,
+                    p.p50,
+                    p.p75,
+                    p.p90,
+                    p.p99,
+                    p.max,
+                ])?;
+            }
+        }
+    }
+    Ok(())
+}
+
+fn recompute_activity_rollup_for_date_in_tx(tx: &Transaction<'_>, date: &str) -> Result<()> {
+    let count: i64 = tx.query_row(
+        "SELECT COUNT(*) FROM transparent_activity WHERE date = ?1",
+        params![date],
+        |r| r.get(0),
+    )?;
+
+    if count == 0 {
+        tx.execute(
+            "DELETE FROM activity_daily_rollup WHERE date = ?1",
+            params![date],
+        )?;
+    } else {
+        tx.execute(
+            "INSERT OR REPLACE INTO activity_daily_rollup (
+                date,
+                shielded_savings_zat, shielded_savings_count,
+                shielded_fast_hop_zat, shielded_fast_hop_count,
+                exchange_shaped_zat, exchange_shaped_count,
+                ordinary_transparent_zat, ordinary_transparent_count
+             )
+             SELECT ?1,
+                COALESCE(SUM(CASE WHEN is_shield = 1 AND dwell_secs >= ?2 THEN value_zat END), 0),
+                COALESCE(SUM(CASE WHEN is_shield = 1 AND dwell_secs >= ?2 THEN 1 END), 0),
+                COALESCE(SUM(CASE WHEN is_shield = 1 AND dwell_secs < ?2 THEN value_zat END), 0),
+                COALESCE(SUM(CASE WHEN is_shield = 1 AND dwell_secs < ?2 THEN 1 END), 0),
+                COALESCE(SUM(CASE WHEN is_shield = 0 AND is_sweep_shaped = 1 THEN value_zat END), 0),
+                COALESCE(SUM(CASE WHEN is_shield = 0 AND is_sweep_shaped = 1 THEN 1 END), 0),
+                COALESCE(SUM(CASE WHEN is_shield = 0 AND is_sweep_shaped = 0 THEN value_zat END), 0),
+                COALESCE(SUM(CASE WHEN is_shield = 0 AND is_sweep_shaped = 0 THEN 1 END), 0)
+             FROM transparent_activity
+             WHERE date = ?1",
+            params![date, SAVINGS_MIN_SECS],
+        )?;
+    }
+    Ok(())
+}
+
+fn recompute_shield_hops_for_date_in_tx(
+    tx: &Transaction<'_>,
+    date: &str,
+    delete_if_empty: bool,
+) -> Result<()> {
+    if delete_if_empty {
+        let remaining: i64 = tx.query_row(
+            "SELECT COUNT(*) FROM transparent_activity WHERE date = ?1",
+            params![date],
+            |r| r.get(0),
+        )?;
+        if remaining == 0 {
+            tx.execute("DELETE FROM shield_hop_daily WHERE date = ?1", params![date])?;
+            return Ok(());
+        }
+    }
+
+    for (base_class, sweep_filter) in SHIELD_HOP_CUTS {
+        let modal_value = match compute_shield_hop_cut(tx, date, sweep_filter, None)? {
+            Some(stats) => {
+                let top = stats.top_value_zat;
+                write_shield_hop_row(tx, date, base_class, &stats)?;
+                Some(top)
+            }
+            None => {
+                write_empty_shield_hop_row(tx, date, base_class)?;
+                None
+            }
+        };
+
+        let norepeat_class = format!("{base_class}_norepeat");
+        match modal_value {
+            Some(exclude_val) => {
+                match compute_shield_hop_cut(tx, date, sweep_filter, Some(exclude_val))? {
+                    Some(stats) => write_shield_hop_row(tx, date, &norepeat_class, &stats)?,
+                    None => write_empty_shield_hop_row(tx, date, &norepeat_class)?,
+                }
+            }
+            None => write_empty_shield_hop_row(tx, date, &norepeat_class)?,
+        }
+    }
+    Ok(())
+}
+
+fn recompute_tx_values_for_date_in_tx(
+    tx: &Transaction<'_>,
+    date: &str,
+    delete_if_empty: bool,
+) -> Result<()> {
+    if delete_if_empty {
+        let remaining: i64 = tx.query_row(
+            "SELECT COUNT(*) FROM tx_transparent_value WHERE date = ?1",
+            params![date],
+            |r| r.get(0),
+        )?;
+        if remaining == 0 {
+            tx.execute("DELETE FROM tx_value_daily WHERE date = ?1", params![date])?;
+            tx.execute("DELETE FROM tx_value_hist WHERE date = ?1", params![date])?;
+            return Ok(());
+        }
+    }
+
+    for (class, pred) in TX_VALUE_CUTS {
+        let filter = format!("date = ?1 AND {pred}");
+        let (n, total): (i64, i64) = tx.query_row(
+            &format!(
+                "SELECT COUNT(*), COALESCE(SUM(value_zat), 0)
+                 FROM tx_transparent_value
+                 WHERE {filter}"
+            ),
+            params![date],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )?;
+
+        tx.execute(
+            "DELETE FROM tx_value_hist WHERE date = ?1 AND class = ?2",
+            params![date, class],
+        )?;
+
+        if n == 0 {
+            tx.execute(
+                "INSERT OR REPLACE INTO tx_value_daily (
+                    date, class, tx_count, total_zat, min_zat,
+                    p10_zat, p25_zat, p50_zat, p75_zat, p90_zat, p95_zat, p99_zat, p999_zat,
+                    max_zat, top_value_zat, top_value_count
+                 ) VALUES (?1, ?2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0)",
+                params![date, class],
+            )?;
+            continue;
+        }
+
+        let wanted: [i64; 8] = [
+            pct_index(n, TX_VALUE_PCTS[0]),
+            pct_index(n, TX_VALUE_PCTS[1]),
+            pct_index(n, TX_VALUE_PCTS[2]),
+            pct_index(n, TX_VALUE_PCTS[3]),
+            pct_index(n, TX_VALUE_PCTS[4]),
+            pct_index(n, TX_VALUE_PCTS[5]),
+            pct_index(n, TX_VALUE_PCTS[6]),
+            pct_index(n, TX_VALUE_PCTS[7]),
+        ];
+        let mut pcts = [0i64; 8];
+        let (mut min_zat, mut max_zat) = (0i64, 0i64);
+        let mut hist: BTreeMap<i64, (i64, i64)> = BTreeMap::new();
+
+        {
+            let mut stmt = tx.prepare(&format!(
+                "SELECT value_zat FROM tx_transparent_value
+                 WHERE {filter}
+                 ORDER BY value_zat ASC"
+            ))?;
+            let mut rows = stmt.query(params![date])?;
+            let mut i = 0i64;
+            while let Some(row) = rows.next()? {
+                let v: i64 = row.get(0)?;
+                if i == 0 {
+                    min_zat = v;
+                }
+                max_zat = v;
+                for (slot, &w) in wanted.iter().enumerate() {
+                    if i == w {
+                        pcts[slot] = v;
+                    }
+                }
+                let e = hist.entry(tx_value_bucket(v)).or_insert((0, 0));
+                e.0 += 1;
+                e.1 += v;
+                i += 1;
+            }
+        }
+
+        let (top_value_zat, top_value_count): (i64, i64) = tx.query_row(
+            &format!(
+                "SELECT value_zat, COUNT(*) AS c
+                 FROM tx_transparent_value
+                 WHERE {filter}
+                 GROUP BY value_zat
+                 ORDER BY c DESC, value_zat DESC
+                 LIMIT 1"
+            ),
+            params![date],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )?;
+
+        tx.execute(
+            "INSERT OR REPLACE INTO tx_value_daily (
+                date, class, tx_count, total_zat, min_zat,
+                p10_zat, p25_zat, p50_zat, p75_zat, p90_zat, p95_zat, p99_zat, p999_zat,
+                max_zat, top_value_zat, top_value_count
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16)",
+            params![
+                date,
+                class,
+                n,
+                total,
+                min_zat,
+                pcts[0],
+                pcts[1],
+                pcts[2],
+                pcts[3],
+                pcts[4],
+                pcts[5],
+                pcts[6],
+                pcts[7],
+                max_zat,
+                top_value_zat,
+                top_value_count,
+            ],
+        )?;
+
+        let mut ins_hist = tx.prepare_cached(
+            "INSERT INTO tx_value_hist (date, class, bucket, tx_count, total_zat)
+             VALUES (?1, ?2, ?3, ?4, ?5)",
+        )?;
+        for (bucket, (cnt, tot)) in hist {
+            ins_hist.execute(params![date, class, bucket, cnt, tot])?;
+        }
+    }
+
+    Ok(())
+}
+
+fn purge_secondary_in_tx(tx: &Transaction<'_>, min_height: i64) -> Result<usize> {
+    let collect_dates = |sql: &str| -> Result<BTreeSet<String>> {
+        let mut stmt = tx.prepare(sql)?;
+        let rows = stmt
+            .query_map(params![min_height], |r| r.get::<_, String>(0))?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        Ok(rows.into_iter().collect())
+    };
+
+    let fee_dates = collect_dates("SELECT DISTINCT date FROM block_fees WHERE height >= ?1")?;
+    let act_dates =
+        collect_dates("SELECT DISTINCT date FROM transparent_activity WHERE height >= ?1")?;
+    let txv_dates =
+        collect_dates("SELECT DISTINCT date FROM tx_transparent_value WHERE height >= ?1")?;
+
+    let del_fees = tx.execute(
+        "DELETE FROM block_fees WHERE height >= ?1",
+        params![min_height],
+    )?;
+    let del_act = tx.execute(
+        "DELETE FROM transparent_activity WHERE height >= ?1",
+        params![min_height],
+    )?;
+    let del_txv = tx.execute(
+        "DELETE FROM tx_transparent_value WHERE height >= ?1",
+        params![min_height],
+    )?;
+
+    let clamped = min_height.saturating_sub(1).max(0);
+    for key in [CURSOR_FEES, CURSOR_ACTIVITY, CURSOR_TX_VALUES] {
+        if let Some(cur) = get_cursor_conn(tx, key)?
+            && cur >= min_height
+        {
+            set_state_conn(tx, key, &clamped.to_string())?;
+        }
+    }
+
+    if !fee_dates.is_empty() {
+        let dates: Vec<String> = fee_dates.into_iter().collect();
+        recompute_daily_fee_stats_in_tx(tx, &dates)?;
+    }
+    for date in &act_dates {
+        recompute_activity_rollup_for_date_in_tx(tx, date)?;
+        recompute_shield_hops_for_date_in_tx(tx, date, true)?;
+    }
+    for date in &txv_dates {
+        recompute_tx_values_for_date_in_tx(tx, date, true)?;
+    }
+
+    Ok(del_fees + del_act + del_txv)
 }
 
 // ---------------------------------------------------------------------------
@@ -4114,5 +7014,856 @@ mod tests {
             store.get_ironwood_tx_amounts_up_to(IRONWOOD_HEIGHT).unwrap(),
             vec![200_000]
         );
+    }
+
+    #[test]
+    fn daily_prices_spot_price_and_status_round_trip() {
+        let store = Store::open_in_memory().unwrap();
+        assert!(store.get_spot_price().unwrap().is_none());
+        let (empty_map, empty_src) = store.get_daily_price_map().unwrap();
+        assert!(empty_map.is_empty());
+        assert_eq!(empty_src, "none");
+
+        let written = store
+            .upsert_daily_prices(&[
+                DailyPrice {
+                    date: "2024-01-01".into(),
+                    zec_usd: 25.5,
+                    source: "coinmetrics".into(),
+                },
+                DailyPrice {
+                    date: "2024-01-02".into(),
+                    zec_usd: 28.0,
+                    source: "coinmetrics".into(),
+                },
+                DailyPrice {
+                    date: "2024-01-03".into(),
+                    zec_usd: -1.0, // ignored
+                    source: "bad".into(),
+                },
+            ])
+            .unwrap();
+        assert_eq!(written, 2);
+
+        let range = store
+            .get_daily_prices(Some("2024-01-02"), Some("2024-01-02"))
+            .unwrap();
+        assert_eq!(range.len(), 1);
+        assert_eq!(range[0].zec_usd, 28.0);
+
+        let (map, src) = store.get_daily_price_map().unwrap();
+        assert_eq!(map.len(), 2);
+        assert_eq!(map["2024-01-01"], 25.5);
+        assert_eq!(src, "coinmetrics");
+
+        let spot = SpotPrice {
+            timestamp: "2024-01-02T12:00:00Z".into(),
+            zec_usd: 29.25,
+            source: "kraken".into(),
+        };
+        store.save_spot_price(&spot).unwrap();
+        assert_eq!(store.get_spot_price().unwrap(), Some(spot));
+
+        let st = store.status().unwrap();
+        assert_eq!(st.daily_prices_count, 2);
+    }
+
+    #[test]
+    fn utxo_survival_spend_cohorts_and_depth_round_trip() {
+        let store = Store::open_in_memory().unwrap();
+
+        let mut map = HashMap::new();
+        map.insert(
+            (0x1111, 0),
+            SurvivalMapEntry {
+                creation_day: 10,
+                creation_week: 1,
+                value_zat: 500_000_000,
+            },
+        );
+        let mut touched = HashSet::new();
+        touched.insert((0x1111, 0));
+        let mut cohorts = HashMap::new();
+        cohorts.insert(
+            1,
+            SurvivalCohortCounts {
+                original_count: 2,
+                original_zat: 1_000_000_000,
+                surviving_count: 1,
+                surviving_zat: 500_000_000,
+            },
+        );
+        let mut spends = HashMap::new();
+        spends.insert(
+            ("2016-11-10".to_string(), "2016-11-07".to_string()),
+            (500_000_000, 1, 200_000_000),
+        );
+        let mut created = HashMap::new();
+        created.insert("2016-11-07".to_string(), (1_000_000_000, 2));
+
+        store
+            .persist_survival_state(&touched, &map, &cohorts, &spends, &created, 4032)
+            .unwrap();
+
+        // Accumulating upsert adds on second persist.
+        store
+            .persist_survival_state(&HashSet::new(), &map, &cohorts, &spends, &created, 4033)
+            .unwrap();
+        assert_eq!(store.get_cursor(CURSOR_SURVIVAL).unwrap(), Some(4033));
+
+        let (loaded_map, loaded_cohorts) = store.load_survival_state().unwrap();
+        assert_eq!(loaded_map, map);
+        assert_eq!(loaded_cohorts, cohorts);
+
+        let sc = store
+            .get_spend_cohorts(Some("2016-11-01"), Some("2016-11-30"))
+            .unwrap();
+        assert_eq!(sc.len(), 1);
+        assert_eq!(sc[0].value_zat, 1_000_000_000);
+        assert_eq!(sc[0].spend_count, 2);
+        assert_eq!(sc[0].shielding_value_zat, 400_000_000);
+
+        store
+            .write_survival_snapshot("2016-11-04", &[("2016-11-04".into(), cohorts[&1])])
+            .unwrap();
+        store
+            .write_survival_snapshot("2016-11-11", &[("2016-11-04".into(), cohorts[&1])])
+            .unwrap();
+        assert_eq!(store.get_utxo_survival(false).unwrap().len(), 2);
+        let latest = store.get_utxo_survival(true).unwrap();
+        assert_eq!(latest.len(), 1);
+        assert_eq!(latest[0].snapshot_week, "2016-11-11");
+
+        // Depth persistence + snapshot
+        let mut dmap = HashMap::new();
+        dmap.insert((1, 0), (0u8, 100 * ZATOSHIS_PER_ZEC));
+        dmap.insert((2, 0), (1u8, 50 * ZATOSHIS_PER_ZEC));
+        dmap.insert((3, 0), (2u8, 30 * ZATOSHIS_PER_ZEC));
+        dmap.insert((4, 0), (3u8, 20 * ZATOSHIS_PER_ZEC));
+        dmap.insert((5, 0), (7u8, 10 * ZATOSHIS_PER_ZEC));
+        let dtouched: HashSet<(u64, u32)> = dmap.keys().copied().collect();
+        store.persist_depth_state(&dtouched, &dmap, 25_000).unwrap();
+        assert_eq!(store.get_cursor(CURSOR_DEPTH).unwrap(), Some(25_000));
+        assert_eq!(store.load_depth_state().unwrap(), dmap);
+
+        let snapped = store.write_depth_snapshot("2024-01-01", &dmap).unwrap();
+        assert_eq!(snapped.len(), 4);
+        assert_eq!(snapped[0].depth_bucket, "coinbase");
+        assert_eq!(snapped[1].depth_bucket, "1 hop");
+        assert_eq!(snapped[2].depth_bucket, "2-3 hops");
+        assert_eq!(snapped[2].total_zat, 50 * ZATOSHIS_PER_ZEC);
+        assert_eq!(snapped[2].utxo_count, 2);
+        assert_eq!(snapped[3].depth_bucket, "4+ hops");
+        assert_eq!(
+            store
+                .get_utxo_depth(Some("2024-01-01"), Some("2024-01-01"))
+                .unwrap(),
+            snapped
+        );
+    }
+
+    #[test]
+    fn tx_values_cuts_percentiles_mode_and_histogram() {
+        let store = Store::open_in_memory().unwrap();
+        let rows = vec![
+            TxTransparentValueRow {
+                height: 10,
+                tx_idx: 1,
+                date: "2026-09-10".into(),
+                value_zat: 12_500_000,
+                t_inputs: 1,
+                t_outputs: 2,
+                shields: false,
+                deshields: false,
+            },
+            TxTransparentValueRow {
+                height: 10,
+                tx_idx: 2,
+                date: "2026-09-10".into(),
+                value_zat: 12_500_000,
+                t_inputs: 1,
+                t_outputs: 1,
+                shields: false,
+                deshields: false,
+            },
+            TxTransparentValueRow {
+                height: 10,
+                tx_idx: 3,
+                date: "2026-09-10".into(),
+                value_zat: 100_000_000,
+                t_inputs: 2,
+                t_outputs: 2,
+                shields: false,
+                deshields: false,
+            },
+            TxTransparentValueRow {
+                height: 11,
+                tx_idx: 1,
+                date: "2026-09-10".into(),
+                value_zat: 500_000_000,
+                t_inputs: 0,
+                t_outputs: 1,
+                shields: false,
+                deshields: true,
+            },
+            TxTransparentValueRow {
+                height: 11,
+                tx_idx: 2,
+                date: "2026-09-10".into(),
+                value_zat: 20_000,
+                t_inputs: 1,
+                t_outputs: 1,
+                shields: true,
+                deshields: false,
+            },
+        ];
+
+        let prior = store
+            .write_tx_value_batch(&rows, Some((10, 11)), Some(11))
+            .unwrap();
+        assert!(prior.is_empty());
+        assert_eq!(store.get_cursor(CURSOR_TX_VALUES).unwrap(), Some(11));
+
+        store.recompute_tx_values_for_date("2026-09-10").unwrap();
+
+        let tr = store
+            .get_tx_value_daily(Some("transparent"), None, None)
+            .unwrap();
+        assert_eq!(tr.len(), 1);
+        assert_eq!(tr[0].tx_count, 3);
+        assert_eq!(tr[0].total_zat, 125_000_000);
+        assert_eq!(tr[0].p50_zat, 12_500_000);
+        assert_eq!(tr[0].top_value_zat, 12_500_000);
+        assert_eq!(tr[0].top_value_count, 2);
+
+        let de = store
+            .get_tx_value_daily(Some("deshield"), None, None)
+            .unwrap();
+        assert_eq!(de[0].tx_count, 1);
+        assert_eq!(de[0].total_zat, 500_000_000);
+
+        let all = store.get_tx_value_daily(Some("all"), None, None).unwrap();
+        assert_eq!(all[0].tx_count, 5);
+
+        let hist = store
+            .get_tx_value_hist(Some("transparent"), Some("2026-09-10"), Some("2026-09-10"))
+            .unwrap();
+        let hist_cnt: i64 = hist.iter().map(|h| h.tx_count).sum();
+        let hist_tot: i64 = hist.iter().map(|h| h.total_zat).sum();
+        assert_eq!(hist_cnt, tr[0].tx_count);
+        assert_eq!(hist_tot, tr[0].total_zat);
+        assert_eq!(tx_value_bucket(100_000_000), 160);
+        assert_eq!(tx_value_bucket(99_999_999), 159);
+    }
+
+    #[test]
+    fn activity_rollup_and_report_with_ironwood_direction_adjustment() {
+        let store = Store::open_in_memory().unwrap();
+
+        // Populate 2 weeks of transparent_activity across prior 7d and last 7d.
+        let rows = vec![
+            // Prior 7d: 2026-08-05
+            TransparentActivityRow {
+                height: 100,
+                tx_idx: 1,
+                vin_idx: 0,
+                date: "2026-08-05".into(),
+                value_zat: 100_000_000,
+                dwell_secs: SAVINGS_MIN_SECS,
+                is_shield: true,
+                origin_deshielded: false,
+                is_sweep_shaped: false,
+            },
+            TransparentActivityRow {
+                height: 100,
+                tx_idx: 2,
+                vin_idx: 0,
+                date: "2026-08-05".into(),
+                value_zat: 200_000_000,
+                dwell_secs: 60,
+                is_shield: false,
+                origin_deshielded: false,
+                is_sweep_shaped: true,
+            },
+            // Last 7d: 2026-08-12
+            TransparentActivityRow {
+                height: 200,
+                tx_idx: 1,
+                vin_idx: 0,
+                date: "2026-08-12".into(),
+                value_zat: 150_000_000,
+                dwell_secs: SAVINGS_MIN_SECS + 10,
+                is_shield: true,
+                origin_deshielded: false,
+                is_sweep_shaped: true, // savings takes priority over sweep
+            },
+            TransparentActivityRow {
+                height: 200,
+                tx_idx: 2,
+                vin_idx: 0,
+                date: "2026-08-12".into(),
+                value_zat: 40_000_000,
+                dwell_secs: 30,
+                is_shield: true,
+                origin_deshielded: false,
+                is_sweep_shaped: false,
+            },
+            TransparentActivityRow {
+                height: 200,
+                tx_idx: 3,
+                vin_idx: 0,
+                date: "2026-08-12".into(),
+                value_zat: 60_000_000,
+                dwell_secs: 30,
+                is_shield: false,
+                origin_deshielded: false,
+                is_sweep_shaped: false,
+            },
+        ];
+        store
+            .write_activity_batch(&rows, Some((100, 200)), Some(200))
+            .unwrap();
+        store.recompute_activity_rollup_for_date("2026-08-05").unwrap();
+        store.recompute_activity_rollup_for_date("2026-08-12").unwrap();
+
+        // Daily stats with Orchard->Ironwood migration (must NOT look like deshielding!).
+        let d_stats = DailyStats {
+            date: "2026-08-12".into(),
+            block_start: 200,
+            block_end: 200,
+            block_count: 1,
+            orchard_inflow_zat: 10_000,
+            orchard_outflow_zat: 1_000_000, // 900_000 migrated to Ironwood, 100_000 real deshield
+            ironwood_inflow_zat: 950_000,   // 900_000 shielded + 50_000 transparent
+            ironwood_inflow_shielded_zat: 900_000,
+            ..DailyStats::default()
+        };
+        store.upsert_daily_stats(&d_stats).unwrap();
+
+        let report = store.load_activity_report("daily").unwrap();
+        assert_eq!(report.as_of, "2026-08-12");
+        assert_eq!(report.buckets.shielded_savings.last_7d.value_zat, 150_000_000);
+        assert_eq!(report.buckets.shielded_savings.prior_7d.value_zat, 100_000_000);
+        assert!(
+            (report.buckets.shielded_savings.trend_pct_7d.unwrap() - 50.0).abs() < 1e-9
+        );
+        assert_eq!(
+            report.buckets.transient_transparent.last_7d.value_zat,
+            100_000_000
+        );
+        assert_eq!(report.buckets.transient_transparent.last_7d.count, 2);
+        // Ironwood-adjusted direction: shield = 10_000 + 50_000 = 60_000; deshield = 1_000_000 - 900_000 = 100_000.
+        assert_eq!(report.direction.shield_zat_7d, 60_000);
+        assert_eq!(report.direction.deshield_zat_7d, 100_000);
+        assert_eq!(report.direction.net_shield_zat_7d, -40_000);
+        assert_eq!(report.daily_series.len(), 2);
+
+        // Weekly & monthly bucketing collapse dates cleanly.
+        let weekly = store.load_activity_report("weekly").unwrap();
+        assert_eq!(weekly.window, "weekly");
+        assert_eq!(weekly.daily_series.len(), 2); // 2026-08-03 and 2026-08-10 Mondays
+        let monthly = store.load_activity_report("monthly").unwrap();
+        assert_eq!(monthly.daily_series.len(), 1);
+        assert_eq!(monthly.daily_series[0].date, "2026-08-01");
+    }
+
+    #[test]
+    fn largest_wallets_pnl_cohorts_privacy_news_and_addr_watch_round_trip() {
+        let store = Store::open_in_memory().unwrap();
+
+        // Seed blocks (post-NU7 for block pace + Orchard forensics) & UTXOs.
+        let b1_time = 1_781_000_000i64; // 2026-06-09 (post-disclosure)
+        let b2_time = b1_time + 25;
+        let b3_time = b2_time + 25;
+        let make_blk = |h: i64, t: i64, orch: i64| BlockBatchEntry {
+            stats: BlockStats {
+                height: h,
+                hash: format!("h_{h}"),
+                time: t,
+                size: 1000,
+                difficulty: 10.0,
+                tx_count: 1,
+                tx_transparent_only: 1,
+                end_pools: Some(sample_pools(1_000_000, orch, 0)),
+                ..BlockStats::default()
+            },
+            flows: vec![BlockFlow {
+                height: h,
+                tx_idx: 0,
+                flow_idx: 0,
+                pool: Pool::Orchard,
+                direction: FlowDirection::Shield,
+                amount_zat: 123_456_789,
+            }],
+            pool_transfers: vec![PoolTransfer {
+                height: h,
+                from_pool: Pool::Transparent,
+                to_pool: Pool::Orchard,
+                amount_zat: 123_456_789,
+            }],
+            ironwood_sources: vec![],
+            ironwood_txs: vec![],
+            date: utc_date_from_timestamp(t),
+        };
+        store
+            .write_block_batch(
+                &[
+                    make_blk(NU7_HEIGHT, b1_time, 123_456_789),
+                    make_blk(NU7_HEIGHT + 1, b2_time, 246_913_578),
+                    make_blk(NU7_HEIGHT + 2, b3_time, 370_370_367),
+                ],
+                Some(NU7_HEIGHT + 2),
+            )
+            .unwrap();
+
+        // 24h post-NU7 block pace.
+        let pace = store.get_block_pace_24h().unwrap().unwrap();
+        assert_eq!(pace.blocks_24h, 3);
+        assert_eq!(pace.median_gap_secs, 25);
+
+        // Orchard forensics.
+        let forensics = store.load_orchard_forensics().unwrap();
+        assert_eq!(forensics.turnstile.days, 1);
+        assert!(!forensics.turnstile.ever_negative);
+        assert!(forensics.turnstile.reconcile_gap_zec.abs() < 1e-9);
+
+        // UTXOs + largest wallets + cache + P&L cohorts.
+        store
+            .apply_utxo_batch(
+                &[],
+                &[
+                    ("tx1".into(), 0, 500_000_000, NU7_HEIGHT),
+                    ("tx2".into(), 1, 900_000_000, NU7_HEIGHT + 1),
+                ],
+                NU7_HEIGHT + 1,
+            )
+            .unwrap();
+        let top = store.top_utxos(1).unwrap();
+        assert_eq!(top, vec![("tx2".into(), 1, 900_000_000)]);
+
+        store
+            .put_cached_wallet_addrs(&[("tx2".into(), 1, "t1whale".into(), "pubkeyhash".into())])
+            .unwrap();
+        let cached = store.get_cached_wallet_addrs(&["tx2".into()]).unwrap();
+        assert_eq!(
+            cached.get(&("tx2".into(), 1)),
+            Some(&("t1whale".into(), "pubkeyhash".into()))
+        );
+
+        store
+            .replace_largest_wallets(&[LargestWalletRow {
+                address: "t1whale".into(),
+                script_type: "pubkeyhash".into(),
+                balance_zat: 900_000_000,
+                utxo_count: 1,
+                updated_at: "2026-06-09T00:00:00Z".into(),
+            }])
+            .unwrap();
+        let lw = store.load_largest_wallets(10).unwrap();
+        assert_eq!(lw.wallet_count, 1);
+        assert_eq!(lw.total_tracked_zat, 900_000_000);
+
+        let pnl_cnt = store.rebuild_pnl_cohorts().unwrap();
+        assert_eq!(pnl_cnt, 1);
+        let pnl = store.get_utxo_pnl_cohorts().unwrap();
+        assert_eq!(pnl[0].value_zat, 1_400_000_000);
+        assert_eq!(pnl[0].utxo_count, 2);
+
+        // Amount usage, Wall of Shame, News events.
+        let raw_flows = store.get_flows_for_amount_usage(NU7_HEIGHT).unwrap();
+        assert_eq!(raw_flows.len(), 3);
+        store
+            .replace_amount_usage(&[AmountUsageRow {
+                rounded_zat: 123_500_000,
+                shield_count: 3,
+                deshield_count: 0,
+            }])
+            .unwrap();
+        assert_eq!(store.get_amount_usage().unwrap().len(), 1);
+        assert_eq!(store.get_all_flows_with_time().unwrap().len(), 3);
+
+        let inc = ShameIncident {
+            shield_height: NU7_HEIGHT,
+            shield_time: b1_time,
+            shield_pool: Pool::Orchard,
+            deshield_height: NU7_HEIGHT + 2,
+            deshield_time: b3_time,
+            deshield_pool: Pool::Orchard,
+            amount_zat: 123_456_789,
+            deshield_zat: 123_450_000,
+            shield_usd: Some(5000.0),
+            deshield_usd: Some(4999.0),
+            mode: "both".into(),
+            match_pct: 0.0055,
+            gap_seconds: 50,
+        };
+        store
+            .replace_wall_of_shame(std::slice::from_ref(&inc))
+            .unwrap();
+        assert_eq!(store.get_wall_of_shame(10).unwrap(), vec![inc]);
+
+        let ev = NewsEvent {
+            date: "2026-06-09".into(),
+            event_type: "tx_volume_spike".into(),
+            theme: "tx".into(),
+            severity: "major".into(),
+            importance: 88.0,
+            headline: "Spike".into(),
+            body: "Body".into(),
+            chart_id: "tx".into(),
+            metric_value: 1000.0,
+            z_score: 4.0,
+        };
+        store
+            .replace_news_events(std::slice::from_ref(&ev))
+            .unwrap();
+        assert_eq!(store.get_news_events(Some("tx"), 10).unwrap(), vec![ev]);
+        assert!(store.get_news_events(Some("price"), 10).unwrap().is_empty());
+
+        // Arbitrary address balance watch.
+        store
+            .apply_addr_watch_chunk(
+                "t1watch",
+                &[
+                    AddrWatchTxDelta {
+                        txid: "tx_spend".into(),
+                        height: 20,
+                        time: 1_767_312_000, // 2026-01-02
+                        outputs: vec![(1, 200)],
+                        spends: vec![("tx_recv".into(), 0)],
+                    },
+                    AddrWatchTxDelta {
+                        txid: "tx_recv".into(),
+                        height: 10,
+                        time: 1_767_225_600, // 2026-01-01
+                        outputs: vec![(0, 700)],
+                        spends: vec![],
+                    },
+                ],
+            )
+            .unwrap();
+        store
+            .update_addr_watch_progress("t1watch", 20, Some(true))
+            .unwrap();
+        // Passing None preserves previous matches_node = Some(true).
+        store
+            .update_addr_watch_progress("t1watch", 25, None)
+            .unwrap();
+        let prog = store.get_addr_watch_progress("t1watch").unwrap().unwrap();
+        assert_eq!(prog.scanned_to, 25);
+        assert_eq!(prog.matches_node, Some(true));
+
+        let hist = store.load_addr_watch_history("t1watch").unwrap();
+        assert_eq!(hist.current_balance_zat, 200);
+        assert_eq!(
+            hist.series,
+            vec![
+                AddrBalanceSeriesPoint {
+                    date: "2026-01-01".into(),
+                    balance_zat: 700,
+                },
+                AddrBalanceSeriesPoint {
+                    date: "2026-01-02".into(),
+                    balance_zat: 200,
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn streaming_privacy_suggestions_includes_ironwood_and_caps_recent() {
+        let store = Store::open_in_memory().unwrap();
+        let t0 = 1_780_000_000i64;
+        let d = utc_date_from_timestamp(t0);
+
+        let e1 = BlockBatchEntry {
+            stats: sample_block_stats(10, t0, "h10"),
+            flows: vec![
+                BlockFlow {
+                    height: 10,
+                    tx_idx: 1,
+                    flow_idx: 0,
+                    pool: Pool::Orchard,
+                    direction: FlowDirection::Shield,
+                    amount_zat: 5 * ZATOSHIS_PER_ZEC,
+                },
+                BlockFlow {
+                    height: 10,
+                    tx_idx: 2,
+                    flow_idx: 0,
+                    pool: Pool::Orchard,
+                    direction: FlowDirection::Deshield,
+                    amount_zat: 100 * ZATOSHIS_PER_ZEC,
+                },
+            ],
+            pool_transfers: vec![],
+            ironwood_sources: vec![],
+            ironwood_txs: vec![],
+            date: d.clone(),
+        };
+        let e2 = BlockBatchEntry {
+            stats: sample_block_stats(11, t0 + 25, "h11"),
+            flows: vec![],
+            pool_transfers: vec![],
+            ironwood_sources: vec![],
+            ironwood_txs: vec![IronwoodTxFlow {
+                height: 11,
+                txid: "iw_tx_1".into(),
+                inflow_zat: 5 * ZATOSHIS_PER_ZEC,
+            }],
+            date: d,
+        };
+        store.write_block_batch(&[e1, e2], Some(11)).unwrap();
+
+        let rep = store.load_privacy_suggestions(1).unwrap();
+        assert_eq!(rep.shield_total, 2, "must count both block_flows and ironwood_tx_flows");
+        assert_eq!(rep.deshield_total, 1);
+        assert_eq!(rep.recent_shield.len(), 1);
+        assert_eq!(
+            rep.recent_shield[0].height, 11,
+            "newest Ironwood shield must appear first in recent_shield"
+        );
+        assert_eq!(rep.recent_shield[0].round, Some(5.0));
+        assert_eq!(rep.recent_deshield.len(), 1);
+        assert_eq!(rep.recent_deshield[0].round, Some(100.0));
+    }
+
+    #[test]
+    fn orchard_forensics_non_tautological_gap_and_wall_of_shame_ordering() {
+        let store = Store::open_in_memory().unwrap();
+        let t0 = 1_781_000_000i64;
+        // Block has end_orchard_zat = None (no valuePools), while pool_transfers has 10 ZEC in.
+        // Non-tautological fallback must be 0, yielding reconcile_gap_zec == 10.0 (not 0.0!).
+        let mut stats = sample_block_stats(100, t0, "no_pools");
+        stats.end_pools = None;
+        store
+            .write_block_batch(
+                &[BlockBatchEntry {
+                    stats,
+                    flows: vec![],
+                    pool_transfers: vec![PoolTransfer {
+                        height: 100,
+                        from_pool: Pool::Transparent,
+                        to_pool: Pool::Orchard,
+                        amount_zat: 10 * ZATOSHIS_PER_ZEC,
+                    }],
+                    ironwood_sources: vec![],
+                    ironwood_txs: vec![],
+                    date: utc_date_from_timestamp(t0),
+                }],
+                Some(100),
+            )
+            .unwrap();
+        let rep = store.load_orchard_forensics().unwrap();
+        assert!(
+            (rep.turnstile.reconcile_gap_zec - 10.0).abs() < 1e-9,
+            "expected non-tautological gap 10.0 ZEC, got {}",
+            rep.turnstile.reconcile_gap_zec
+        );
+
+        // Wall of Shame orders by shield_time DESC, id ASC.
+        let mk = |h: i64, st: i64| ShameIncident {
+            shield_height: h,
+            shield_time: st,
+            shield_pool: Pool::Orchard,
+            deshield_height: h + 1,
+            deshield_time: st + 100,
+            deshield_pool: Pool::Orchard,
+            amount_zat: 123_456_789,
+            deshield_zat: 123_456_789,
+            shield_usd: Some(5000.0),
+            deshield_usd: Some(5000.0),
+            mode: "both".into(),
+            match_pct: 0.0,
+            gap_seconds: 100,
+        };
+        store
+            .replace_wall_of_shame(&[mk(1, 1_700_000_100), mk(2, 1_700_000_500), mk(3, 1_700_000_500)])
+            .unwrap();
+        let ordered = store.get_wall_of_shame(10).unwrap();
+        assert_eq!(
+            ordered.iter().map(|i| i.shield_height).collect::<Vec<_>>(),
+            vec![2, 3, 1]
+        );
+    }
+
+    #[test]
+    fn chunked_survival_and_depth_loads_handle_negative_hashes_and_keyset_boundaries() {
+        let store = Store::open_in_memory().unwrap();
+        let mut smap = HashMap::new();
+        let mut touched = HashSet::new();
+        let keys = [
+            (u64::MAX, 0u32),       // i64 = -1
+            (1u64 << 63, 0u32),     // i64 = i64::MIN
+            (1u64 << 63, 2u32),     // same txid_hash, higher vout
+            (0u64, 0u32),
+            (42u64, 1u32),
+            (42u64, 5u32),
+            (i64::MAX as u64, 0u32),
+        ];
+        for (idx, &k) in keys.iter().enumerate() {
+            smap.insert(
+                k,
+                SurvivalMapEntry {
+                    creation_day: idx as u16,
+                    creation_week: 1,
+                    value_zat: (idx as i64 + 1) * 1_000,
+                },
+            );
+            touched.insert(k);
+        }
+        let mut cohorts = HashMap::new();
+        cohorts.insert(
+            1u16,
+            SurvivalCohortCounts {
+                original_count: 7,
+                original_zat: 28_000,
+                surviving_count: 7,
+                surviving_zat: 28_000,
+            },
+        );
+        store
+            .persist_survival_state(&touched, &smap, &cohorts, &HashMap::new(), &HashMap::new(), 10)
+            .unwrap();
+        let (loaded_s, loaded_c) = store.load_survival_state_chunked(2).unwrap();
+        assert_eq!(loaded_s, smap);
+        assert_eq!(loaded_c, cohorts);
+
+        let dmap: HashMap<(u64, u32), (u8, i64)> = keys
+            .iter()
+            .enumerate()
+            .map(|(i, &k)| (k, (i as u8, (i as i64 + 1) * 500)))
+            .collect();
+        store.persist_depth_state(&touched, &dmap, 10).unwrap();
+        let loaded_d = store.load_depth_state_chunked(2).unwrap();
+        assert_eq!(loaded_d, dmap);
+    }
+
+    #[test]
+    fn purge_secondary_from_and_activity_as_of_anchor() {
+        let store = Store::open_in_memory().unwrap();
+        // Seed 2 days across heights 10 (day 1) and 20 (day 2).
+        store
+            .write_fee_batch(
+                &[
+                    (10, 1, "2026-08-01".into(), 10_000),
+                    (20, 1, "2026-08-02".into(), 20_000),
+                ],
+                None,
+                Some(20),
+            )
+            .unwrap();
+        store
+            .recompute_daily_fee_stats(&["2026-08-01".into(), "2026-08-02".into()])
+            .unwrap();
+
+        store
+            .write_activity_batch(
+                &[
+                    TransparentActivityRow {
+                        height: 10,
+                        tx_idx: 1,
+                        vin_idx: 0,
+                        date: "2026-08-01".into(),
+                        value_zat: 100_000_000,
+                        dwell_secs: SAVINGS_MIN_SECS + 10,
+                        is_shield: true,
+                        origin_deshielded: false,
+                        is_sweep_shaped: false,
+                    },
+                    TransparentActivityRow {
+                        height: 20,
+                        tx_idx: 1,
+                        vin_idx: 0,
+                        date: "2026-08-02".into(),
+                        value_zat: 200_000_000,
+                        dwell_secs: SAVINGS_MIN_SECS + 10,
+                        is_shield: true,
+                        origin_deshielded: false,
+                        is_sweep_shaped: false,
+                    },
+                ],
+                None,
+                Some(20),
+            )
+            .unwrap();
+        for d in ["2026-08-01", "2026-08-02"] {
+            store.recompute_activity_rollup_for_date(d).unwrap();
+            store.recompute_shield_hops_for_date(d).unwrap();
+        }
+
+        store
+            .write_tx_value_batch(
+                &[
+                    TxTransparentValueRow {
+                        height: 10,
+                        tx_idx: 1,
+                        date: "2026-08-01".into(),
+                        value_zat: 100_000_000,
+                        t_inputs: 1,
+                        t_outputs: 1,
+                        shields: false,
+                        deshields: false,
+                    },
+                    TxTransparentValueRow {
+                        height: 20,
+                        tx_idx: 1,
+                        date: "2026-08-02".into(),
+                        value_zat: 200_000_000,
+                        t_inputs: 1,
+                        t_outputs: 1,
+                        shields: false,
+                        deshields: false,
+                    },
+                ],
+                None,
+                Some(20),
+            )
+            .unwrap();
+        for d in ["2026-08-01", "2026-08-02"] {
+            store.recompute_tx_values_for_date(d).unwrap();
+        }
+        assert_eq!(store.get_tx_value_min_height().unwrap(), Some(10));
+
+        // Purge from height 20 -> day 2 emptied and deleted cleanly; cursors clamped to 19!
+        let deleted = store.purge_secondary_from(20).unwrap();
+        assert_eq!(deleted, 3);
+        assert_eq!(store.get_cursor(CURSOR_FEES).unwrap(), Some(19));
+        assert_eq!(store.get_cursor(CURSOR_ACTIVITY).unwrap(), Some(19));
+        assert_eq!(store.get_cursor(CURSOR_TX_VALUES).unwrap(), Some(19));
+
+        assert_eq!(store.get_daily_fee_stats(None, None).unwrap().len(), 1);
+        assert_eq!(store.get_activity_daily_rollup(None, None).unwrap().len(), 1);
+        assert!(
+            store
+                .get_shield_hop_daily(None, Some("2026-08-02"), Some("2026-08-02"))
+                .unwrap()
+                .is_empty()
+        );
+        assert!(
+            store
+                .get_tx_value_daily(None, Some("2026-08-02"), Some("2026-08-02"))
+                .unwrap()
+                .is_empty()
+        );
+        assert!(
+            store
+                .get_tx_value_hist(None, Some("2026-08-02"), Some("2026-08-02"))
+                .unwrap()
+                .is_empty()
+        );
+
+        // Activity report anchors as_of on MAX(date) FROM daily_stats even when ahead of activity rollup!
+        store
+            .upsert_daily_stats(&DailyStats {
+                date: "2026-08-10".into(),
+                block_start: 100,
+                block_end: 100,
+                block_count: 1,
+                ..DailyStats::default()
+            })
+            .unwrap();
+        let act = store.load_activity_report("daily").unwrap();
+        assert_eq!(act.as_of, "2026-08-10");
     }
 }

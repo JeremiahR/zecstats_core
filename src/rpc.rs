@@ -175,6 +175,7 @@ pub trait ZcashRpc: Send + Sync {
     async fn get_network_hash_ps(&self) -> Result<f64>;
     async fn get_node_info(&self) -> Result<NodeInfo>;
     async fn get_address_balance(&self, address: &str) -> Result<AddressBalance>;
+    async fn get_address_txids(&self, address: &str, start: u64, end: u64) -> Result<Vec<String>>;
 
     /// Acquire a fairness permit for background backfill loops so live tip
     /// synchronization retains head-room within `max_inflight`.
@@ -219,6 +220,10 @@ impl<T: ZcashRpc + ?Sized> ZcashRpc for Arc<T> {
 
     async fn get_address_balance(&self, address: &str) -> Result<AddressBalance> {
         (**self).get_address_balance(address).await
+    }
+
+    async fn get_address_txids(&self, address: &str, start: u64, end: u64) -> Result<Vec<String>> {
+        (**self).get_address_txids(address, start, end).await
     }
 
     async fn acquire_backfill_permit(&self) -> Option<OwnedSemaphorePermit> {
@@ -519,6 +524,16 @@ impl ZcashRpc for RpcClient {
         validate_address_balance(address, bal)
     }
 
+    async fn get_address_txids(&self, address: &str, start: u64, end: u64) -> Result<Vec<String>> {
+        let txids: Vec<String> = self
+            .call(
+                "getaddresstxids",
+                json!([{ "addresses": [address], "start": start, "end": end }]),
+            )
+            .await?;
+        Ok(dedup_txids_preserve_order(txids))
+    }
+
     async fn acquire_backfill_permit(&self) -> Option<OwnedSemaphorePermit> {
         self.backfill.clone().acquire_owned().await.ok()
     }
@@ -646,6 +661,14 @@ fn validate_address_balance(address: &str, bal: AddressBalance) -> Result<Addres
     Ok(bal)
 }
 
+fn dedup_txids_preserve_order(txids: Vec<String>) -> Vec<String> {
+    let mut seen = HashSet::with_capacity(txids.len());
+    txids
+        .into_iter()
+        .filter(|txid| seen.insert(txid.clone()))
+        .collect()
+}
+
 // ---------------------------------------------------------------------------
 // Retry helper
 // ---------------------------------------------------------------------------
@@ -689,6 +712,7 @@ struct MockRpcState {
     raw_txs: HashMap<String, RawTransaction>,
     headers: HashMap<String, BlockHeader>,
     address_balances: HashMap<String, AddressBalance>,
+    address_txids: HashMap<String, Vec<String>>,
     hashps: Option<f64>,
     node_info: Option<NodeInfo>,
     failed_heights: HashSet<u64>,
@@ -787,6 +811,21 @@ impl MockRpc {
             .expect("MockRpc lock poisoned")
             .address_balances
             .insert(address.into(), balance);
+        self
+    }
+
+    /// Explicitly override the txid list returned by `get_address_txids` for
+    /// `address` (duplicates are removed while preserving order).
+    pub fn insert_address_txids(
+        &self,
+        address: impl Into<String>,
+        txids: Vec<String>,
+    ) -> &Self {
+        self.state
+            .write()
+            .expect("MockRpc lock poisoned")
+            .address_txids
+            .insert(address.into(), txids);
         self
     }
 
@@ -991,6 +1030,121 @@ impl ZcashRpc for MockRpc {
             .cloned()
             .ok_or_else(|| anyhow!("mock address balance not found for {address}"))?;
         validate_address_balance(address, bal)
+    }
+
+    async fn get_address_txids(&self, address: &str, start: u64, end: u64) -> Result<Vec<String>> {
+        self.record_call("getaddresstxids");
+        let st = self.state.read().expect("MockRpc lock poisoned");
+
+        // Map known txid -> height for optional height-window filtering.
+        let mut tx_heights: HashMap<&str, u64> = HashMap::new();
+        for (&h, blk) in &st.blocks_v2 {
+            for tx in &blk.tx {
+                if !tx.txid.is_empty() {
+                    tx_heights.insert(tx.txid.as_str(), h);
+                }
+            }
+        }
+        for (txid, raw) in &st.raw_txs {
+            if let Some(h) = raw.height.and_then(|v| u64::try_from(v).ok()) {
+                tx_heights.insert(txid.as_str(), h);
+            }
+        }
+
+        let in_range = |h: u64| -> bool {
+            if start == 0 && end == 0 {
+                true
+            } else {
+                h >= start && h <= end
+            }
+        };
+
+        if let Some(list) = st.address_txids.get(address) {
+            let filtered: Vec<String> = list
+                .iter()
+                .filter(|txid| match tx_heights.get(txid.as_str()) {
+                    Some(&h) => in_range(h),
+                    None => true,
+                })
+                .cloned()
+                .collect();
+            return Ok(dedup_txids_preserve_order(filtered));
+        }
+
+        // Derive from inserted blocks_v2 and raw_txs: collect every output paid
+        // to `address` across all known txs so spending txs are matched too.
+        let spk_matches = |spk: &crate::model::ScriptPubKey| -> bool {
+            spk.addresses.iter().any(|a| a == address)
+                || spk.address.as_deref() == Some(address)
+        };
+        let tx_outputs_to_addr = |tx: &crate::model::TxInBlock| -> Vec<u32> {
+            let mut out = Vec::new();
+            for (idx, vo) in tx.vout.iter().enumerate() {
+                if vo.script_pub_key.as_ref().is_some_and(spk_matches) {
+                    out.push(vo.n.unwrap_or(idx as u32));
+                }
+            }
+            for (idx, vo) in tx.pqvout.iter().enumerate() {
+                if vo.script_pub_key.as_ref().is_some_and(spk_matches) {
+                    out.push(vo.n.unwrap_or(idx as u32));
+                }
+            }
+            out
+        };
+
+        let mut owned_outpoints: HashSet<(String, u32)> = HashSet::new();
+        for blk in st.blocks_v2.values() {
+            for tx in &blk.tx {
+                for vout_idx in tx_outputs_to_addr(tx) {
+                    owned_outpoints.insert((tx.txid.clone(), vout_idx));
+                }
+            }
+        }
+        for raw in st.raw_txs.values() {
+            for vout_idx in tx_outputs_to_addr(&raw.tx) {
+                owned_outpoints.insert((raw.tx.txid.clone(), vout_idx));
+            }
+        }
+
+        let mut matched_by_height: Vec<(u64, usize, String)> = Vec::new();
+        let mut sorted_blocks: Vec<(&u64, &BlockV2)> = st.blocks_v2.iter().collect();
+        sorted_blocks.sort_by_key(|(h, _)| **h);
+        for (&h, blk) in sorted_blocks {
+            if !in_range(h) {
+                continue;
+            }
+            for (tx_idx, tx) in blk.tx.iter().enumerate() {
+                let pays = !tx_outputs_to_addr(tx).is_empty();
+                let spends = tx
+                    .transparent_inputs()
+                    .into_iter()
+                    .any(|op| owned_outpoints.contains(&op));
+                if pays || spends {
+                    matched_by_height.push((h, tx_idx, tx.txid.clone()));
+                }
+            }
+        }
+        for raw in st.raw_txs.values() {
+            let Some(h) = raw.height.and_then(|v| u64::try_from(v).ok()) else {
+                continue;
+            };
+            if !in_range(h) {
+                continue;
+            }
+            let pays = !tx_outputs_to_addr(&raw.tx).is_empty();
+            let spends = raw
+                .tx
+                .transparent_inputs()
+                .into_iter()
+                .any(|op| owned_outpoints.contains(&op));
+            if pays || spends {
+                matched_by_height.push((h, usize::MAX, raw.tx.txid.clone()));
+            }
+        }
+
+        matched_by_height.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+        let txids: Vec<String> = matched_by_height.into_iter().map(|(_, _, id)| id).collect();
+        Ok(dedup_txids_preserve_order(txids))
     }
 }
 
@@ -1879,5 +2033,113 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(bytes.len(), 2048);
+    }
+
+    #[tokio::test]
+    async fn get_address_txids_preserves_order_deduplicates_and_derives_in_mock() {
+        let (url, state) = spawn_test_server(|_headers, req| {
+            assert_eq!(req["method"], "getaddresstxids");
+            assert_eq!(
+                req["params"],
+                json!([{ "addresses": ["t1watch"], "start": 10u64, "end": 50u64 }])
+            );
+            // tx_self appears twice because it both spends and pays t1watch.
+            json_ok(json!(["tx_1", "tx_self", "tx_self", "tx_2", "tx_1"]))
+        })
+        .await;
+
+        let client = RpcClient::new(fast_config(url)).unwrap();
+        let txids = client.get_address_txids("t1watch", 10, 50).await.unwrap();
+        assert_eq!(txids, vec!["tx_1", "tx_self", "tx_2"]);
+        assert_eq!(state.calls.lock().await.len(), 1);
+
+        // MockRpc explicit override deduplicates while preserving order.
+        let mock = MockRpc::new();
+        mock.insert_address_txids(
+            "t1explicit",
+            vec![
+                "tx_a".into(),
+                "tx_b".into(),
+                "tx_a".into(),
+                "tx_c".into(),
+                "tx_b".into(),
+            ],
+        );
+        assert_eq!(
+            mock.get_address_txids("t1explicit", 1, 100).await.unwrap(),
+            vec!["tx_a", "tx_b", "tx_c"]
+        );
+
+        // MockRpc derived from blocks_v2 tracks receives, spends, self-spends, and height bounds.
+        let b10 = BlockV2 {
+            hash: "h10".into(),
+            height: 10,
+            time: 1_700_000_000,
+            tx: vec![TxInBlock {
+                txid: "tx_recv".into(),
+                vout: vec![TxVout {
+                    value_zat: Some(500),
+                    n: Some(0),
+                    script_pub_key: Some(crate::model::ScriptPubKey {
+                        addresses: vec!["t1derived".into()],
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                }],
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let b20 = BlockV2 {
+            hash: "h20".into(),
+            height: 20,
+            time: 1_700_000_100,
+            tx: vec![TxInBlock {
+                txid: "tx_spend_and_change".into(),
+                vin: vec![crate::model::TxVin {
+                    txid: Some("tx_recv".into()),
+                    vout: Some(0),
+                    ..Default::default()
+                }],
+                vout: vec![
+                    TxVout {
+                        value_zat: Some(300),
+                        n: Some(0),
+                        script_pub_key: Some(crate::model::ScriptPubKey {
+                            addresses: vec!["t1other".into()],
+                            ..Default::default()
+                        }),
+                        ..Default::default()
+                    },
+                    TxVout {
+                        value_zat: Some(190),
+                        n: Some(1),
+                        script_pub_key: Some(crate::model::ScriptPubKey {
+                            address: Some("t1derived".into()),
+                            ..Default::default()
+                        }),
+                        ..Default::default()
+                    },
+                ],
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        mock.insert_block_v2(b10).insert_block_v2(b20);
+
+        assert_eq!(
+            mock.get_address_txids("t1derived", 1, 100).await.unwrap(),
+            vec!["tx_recv", "tx_spend_and_change"]
+        );
+        assert_eq!(
+            mock.get_address_txids("t1derived", 11, 20).await.unwrap(),
+            vec!["tx_spend_and_change"]
+        );
+        assert!(
+            mock.get_address_txids("t1derived", 21, 30)
+                .await
+                .unwrap()
+                .is_empty()
+        );
     }
 }

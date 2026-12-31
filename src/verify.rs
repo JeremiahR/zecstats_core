@@ -36,7 +36,12 @@ use crate::metrics::{
 use crate::model::{ChainSupply, DailyFeeStats, DailyStats, PoolBalances, ValuePoolEntry};
 use crate::rpc::ZcashRpc;
 use crate::store::{
-    CURSOR_ACTIVITY, CURSOR_ADDRESSES, CURSOR_FEES, CURSOR_UTXO, STATE_UNKNOWN_POOL_ID, Store,
+    CURSOR_ACTIVITY, CURSOR_ADDRESSES, CURSOR_FEES, CURSOR_TX_VALUES, CURSOR_UTXO,
+    STATE_UNKNOWN_POOL_ID, Store, UtxoSurvivalRow,
+};
+use crate::valuation::{
+    CostBasisInput, build_pool_pnl, build_realized_report, build_transparent_pnl,
+    build_valuation_report, cost_basis_series,
 };
 
 const USER_AGENT: &str = "zecstats_core/0.1";
@@ -47,7 +52,19 @@ const FOUNDERS_EPS_ZEC: f64 = 1e-4;
 const DIFFICULTY_REL_TOL: f64 = 1e-4;
 const ROLLUP_DIFFICULTY_REL_TOL: f64 = 1e-9;
 const UTXO_DRIFT_TOLERANCE_PCT: f64 = 0.5;
+const UTXO_DEPTH_BUCKET_REL_TOL: f64 = 0.01;
+const LARGEST_WALLETS_TIP_LAG_BLOCKS: u64 = 5_000;
+const LARGEST_WALLETS_REL_TOL: f64 = 0.01;
+const INFLATION_ZEC_ABS_TOL: f64 = 0.05;
+const INFLATION_MAD_ABS_TOL: f64 = 1e-3;
+const INFLATION_ISI_TOL: f64 = 2.0;
+const PRIVACY_SUGGESTIONS_REL_TOL: f64 = 0.02;
+const PRICE_CROSS_CHECK_REL_TOL: f64 = 0.02;
+const ZECSTATS_PRICE_REL_TOL: f64 = 1e-3;
+const NUPL_STRUCTURAL_TOL: f64 = 1e-6;
+const FULL_HISTORY_GENESIS_CUTOFF_DATE: &str = "2016-11-05";
 const NO_CACHE_HINT: &str = "run 'zecstats_core sync' first";
+const PRICE_DISCLOSURE_SKIP_HINT: &str = "No ZEC/USD prices configured; pass --price-source <coinmetrics|kraken|coinbase|coingecko|zecstats|custom|csv> and run 'zecstats_core sync --prices'";
 
 /// Maximum remote HTTP response body accepted by [`verify_remote`] (32 MiB).
 pub const MAX_REMOTE_RESPONSE_BYTES: usize = 32 * 1024 * 1024;
@@ -1451,6 +1468,11 @@ pub async fn verify_remote(
     opts: &VerifyOptions,
 ) -> Result<VerificationReport> {
     let parsed_url = validate_remote_base_url(&opts.base_url)?;
+    if let (Some(from), Some(to)) = (&opts.from_date, &opts.to_date)
+        && from > to
+    {
+        anyhow::bail!("invalid date range: from_date ({from}) is after to_date ({to})");
+    }
     let base = parsed_url.as_str().trim_end_matches('/').to_string();
 
     let local_audit = audit_local(Some(rpc), Some(store)).await?;
@@ -1600,6 +1622,65 @@ pub async fn verify_remote(
     );
     endpoints.push(verify_utxo_cohorts(&client, &base, store, opts).await);
 
+    // --- Extended pure-node & hybrid on-chain + USD checks (Full mode) ---
+    if opts.mode == VerifyMode::Full {
+        let min_tx_val_h = db(store, Store::get_tx_value_min_height).await?;
+        let tx_val_incomplete_min = incomplete_leading_date(rpc, store, min_tx_val_h).await;
+
+        // Pure-node extended endpoints
+        endpoints.push(verify_utxo_survival(&client, &base, store, opts).await);
+        endpoints.push(verify_utxo_depth(&client, &base, store, opts).await);
+        endpoints.push(
+            verify_tx_values(
+                &client,
+                &base,
+                store,
+                tx_val_incomplete_min.as_deref(),
+                opts,
+            )
+            .await,
+        );
+        endpoints.push(
+            verify_activity(
+                &client,
+                &base,
+                store,
+                activity_incomplete_min.as_deref(),
+                opts,
+            )
+            .await,
+        );
+        endpoints.push(verify_largest_wallets(&client, &base, store, node_tip_height, opts).await);
+        endpoints.push(verify_inflation(&client, &base, store, node_tip_height, opts).await);
+        endpoints.push(
+            verify_privacy_suggestions(&client, &base, store, node_tip_height, opts).await,
+        );
+
+        // Hybrid on-chain + ZEC/USD price endpoints (explicitly disclosed; Skip when unpriced)
+        endpoints.push(
+            verify_realized(
+                &client,
+                &base,
+                store,
+                block_incomplete_min.as_deref(),
+                opts,
+            )
+            .await,
+        );
+        endpoints.push(
+            verify_valuation(
+                &client,
+                &base,
+                store,
+                block_incomplete_min.as_deref(),
+                opts,
+            )
+            .await,
+        );
+        endpoints.push(verify_transparent_pnl(&client, &base, store, node_tip_height, opts).await);
+        endpoints.push(verify_pool_pnl(&client, &base, store, node_tip_height, opts).await);
+    }
+
     let mut passed_endpoints = 0;
     let mut failed_endpoints = 0;
     let mut skipped_endpoints = 0;
@@ -1677,6 +1758,61 @@ async fn fetch_json<T: DeserializeOwned>(
 async fn fetch_text(client: &reqwest::Client, base: &str, path: &str) -> Result<String> {
     let bytes = fetch_bytes(client, base, path).await?;
     String::from_utf8(bytes).with_context(|| format!("decoding UTF-8 body from GET {base}{path}"))
+}
+
+enum OptionalFetch<T> {
+    Ok(T),
+    NotFound,
+    Err(anyhow::Error),
+}
+
+async fn fetch_optional_json<T: DeserializeOwned>(
+    client: &reqwest::Client,
+    base: &str,
+    path: &str,
+) -> OptionalFetch<T> {
+    let url = format!("{base}{path}");
+    let mut resp = match client.get(&url).send().await {
+        Ok(r) => r,
+        Err(e) => return OptionalFetch::Err(anyhow::anyhow!("GET {url} failed: {e}")),
+    };
+    let status = resp.status();
+    if status == reqwest::StatusCode::NOT_FOUND {
+        return OptionalFetch::NotFound;
+    }
+    if !status.is_success() {
+        return OptionalFetch::Err(anyhow::anyhow!("GET {url} returned HTTP {status}"));
+    }
+    if let Some(cl) = resp.content_length()
+        && cl > MAX_REMOTE_RESPONSE_BYTES as u64
+    {
+        return OptionalFetch::Err(anyhow::anyhow!(
+            "GET {url} response Content-Length {cl} exceeds limit {MAX_REMOTE_RESPONSE_BYTES} bytes"
+        ));
+    }
+    let mut buf = Vec::new();
+    while let Some(chunk_res) = resp.chunk().await.transpose() {
+        let chunk = match chunk_res {
+            Ok(c) => c,
+            Err(e) => {
+                return OptionalFetch::Err(anyhow::anyhow!(
+                    "reading response chunk from GET {url}: {e}"
+                ));
+            }
+        };
+        if buf.len().saturating_add(chunk.len()) > MAX_REMOTE_RESPONSE_BYTES {
+            return OptionalFetch::Err(anyhow::anyhow!(
+                "GET {url} response body exceeds limit of {MAX_REMOTE_RESPONSE_BYTES} bytes"
+            ));
+        }
+        buf.extend_from_slice(&chunk);
+    }
+    match serde_json::from_slice::<T>(&buf) {
+        Ok(v) => OptionalFetch::Ok(v),
+        Err(e) => OptionalFetch::Err(anyhow::anyhow!(
+            "decoding JSON from GET {base}{path}: {e}"
+        )),
+    }
 }
 
 struct EndpointAcc {
@@ -4698,6 +4834,2488 @@ async fn verify_utxo_cohorts(
 }
 
 // ---------------------------------------------------------------------------
+// Endpoint 16: GET /api/utxo-survival?latest=1
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Deserialize)]
+struct RemoteUtxoSurvivalRow {
+    snapshot_week: String,
+    creation_week: String,
+    original_zat: i64,
+    surviving_zat: i64,
+}
+
+async fn verify_utxo_survival(
+    client: &reqwest::Client,
+    base: &str,
+    store: &Store,
+    opts: &VerifyOptions,
+) -> EndpointVerification {
+    const EP: &str = "/api/utxo-survival?latest=1";
+    let remote: Vec<RemoteUtxoSurvivalRow> = match fetch_optional_json(client, base, EP).await {
+        OptionalFetch::Ok(v) => v,
+        OptionalFetch::NotFound => {
+            return EndpointAcc::finish_skip(EP, "Endpoint not exposed by target (HTTP 404)".into());
+        }
+        OptionalFetch::Err(e) => return EndpointAcc::finish_fail(EP, format!("fetch failed: {e}")),
+    };
+
+    if remote.is_empty() {
+        return EndpointAcc::finish_skip(
+            EP,
+            "Remote /api/utxo-survival?latest=1 returned 0 rows".into(),
+        );
+    }
+
+    let mut acc = EndpointAcc::new(EP, opts);
+
+    // Structural check: every row must satisfy original_zat >= surviving_zat >= 0.
+    for r in &remote {
+        if r.surviving_zat < 0 || r.original_zat < r.surviving_zat {
+            acc.checked_items += 1;
+            acc.push_diff(
+                format!("{}[{}]", r.snapshot_week, r.creation_week),
+                "survival_bounds",
+                "original_zat >= surviving_zat >= 0",
+                format!(
+                    "original_zat={}, surviving_zat={}",
+                    r.original_zat, r.surviving_zat
+                ),
+                None,
+            );
+        }
+    }
+
+    let remote_snap_week = remote[0].snapshot_week.clone();
+    let remote_snap_week_query = remote_snap_week.clone();
+    let (local_latest, local_matching) = match db(store, move |s| {
+        let latest = s.get_utxo_survival(true)?;
+        let matching = if latest
+            .first()
+            .is_some_and(|l| l.snapshot_week == remote_snap_week_query)
+        {
+            latest.clone()
+        } else if !latest.is_empty() {
+            s.get_utxo_survival(false)?
+                .into_iter()
+                .filter(|r| r.snapshot_week == remote_snap_week_query)
+                .collect()
+        } else {
+            Vec::new()
+        };
+        Ok((latest, matching))
+    })
+    .await
+    {
+        Ok(v) => v,
+        Err(e) => return EndpointAcc::finish_fail(EP, format!("local query failed: {e}")),
+    };
+
+    if local_latest.is_empty() {
+        if acc.total_mismatches > 0 {
+            return acc.finish(String::new());
+        }
+        return EndpointAcc::finish_skip(
+            EP,
+            "No local utxo_cohort_survival cached; run 'zecstats_core sync --survival' first"
+                .into(),
+        );
+    }
+
+    if local_matching.is_empty() {
+        if acc.total_mismatches > 0 {
+            return acc.finish(String::new());
+        }
+        let local_week = local_latest
+            .first()
+            .map(|r| r.snapshot_week.as_str())
+            .unwrap_or("none");
+        return EndpointAcc::finish_skip(
+            EP,
+            format!(
+                "Remote survival snapshot_week ({remote_snap_week}) not present in local cache (latest: {local_week}); run 'zecstats_core sync --survival'"
+            ),
+        );
+    }
+
+    let local_map: HashMap<(&str, &str), &UtxoSurvivalRow> = local_matching
+        .iter()
+        .map(|r| ((r.snapshot_week.as_str(), r.creation_week.as_str()), r))
+        .collect();
+    let allow_intra_week_drift = !opts.include_edge_day;
+
+    let mut exact_surviving_all = true;
+    let mut overlap_rows: Vec<(&RemoteUtxoSurvivalRow, &UtxoSurvivalRow)> = Vec::new();
+    for r in &remote {
+        if !date_in_filter(&r.creation_week, opts) {
+            continue;
+        }
+        if let Some(&l) = local_map.get(&(r.snapshot_week.as_str(), r.creation_week.as_str())) {
+            if l.surviving_zat != r.surviving_zat {
+                exact_surviving_all = false;
+            }
+            overlap_rows.push((r, l));
+        }
+    }
+
+    if overlap_rows.is_empty() {
+        if acc.total_mismatches > 0 {
+            return acc.finish(String::new());
+        }
+        return EndpointAcc::finish_skip(
+            EP,
+            "No overlapping (snapshot_week, creation_week) rows in utxo_cohort_survival".into(),
+        );
+    }
+
+    if !allow_intra_week_drift || exact_surviving_all {
+        for (r, l) in &overlap_rows {
+            acc.checked_items += 1;
+            let scope = format!("{}[{}]", r.snapshot_week, r.creation_week);
+            let mut ok = true;
+            ok &= acc.check_eq_i64(&scope, "original_zat", l.original_zat, r.original_zat);
+            ok &= acc.check_eq_i64(&scope, "surviving_zat", l.surviving_zat, r.surviving_zat);
+            if ok {
+                acc.matched_items += 1;
+            }
+        }
+        let checked = overlap_rows.len();
+        return acc.finish(format!(
+            "Exact match across {checked} UTXO survival cohort row(s) at snapshot_week {remote_snap_week}"
+        ));
+    }
+
+    // Intra-week snapshot height drift: enforce exact `original_zat` on all
+    // completed creation weeks (`creation_week < remote_snap_week`) and verify
+    // aggregate surviving conservation within `UTXO_DRIFT_TOLERANCE_PCT`.
+    let mut local_surv_sum: i128 = 0;
+    let mut remote_surv_sum: i128 = 0;
+    for (r, l) in &overlap_rows {
+        local_surv_sum += l.surviving_zat as i128;
+        remote_surv_sum += r.surviving_zat as i128;
+        if r.creation_week < remote_snap_week {
+            acc.checked_items += 1;
+            let scope = format!("{}[{}]", r.snapshot_week, r.creation_week);
+            if acc.check_eq_i64(&scope, "original_zat", l.original_zat, r.original_zat) {
+                acc.matched_items += 1;
+            }
+        }
+    }
+
+    acc.checked_items += 1;
+    let diff = (remote_surv_sum - local_surv_sum).abs();
+    let drift_pct = if local_surv_sum > 0 {
+        (diff as f64 / local_surv_sum as f64) * 100.0
+    } else if diff == 0 {
+        0.0
+    } else {
+        100.0
+    };
+    if drift_pct <= UTXO_DRIFT_TOLERANCE_PCT {
+        acc.matched_items += 1;
+    } else {
+        acc.push_diff(
+            &remote_snap_week,
+            "surviving_total_zat",
+            local_surv_sum.to_string(),
+            remote_surv_sum.to_string(),
+            Some(format!(
+                "{:+} ({drift_pct:.4}%)",
+                remote_surv_sum - local_surv_sum
+            )),
+        );
+    }
+
+    acc.finish(format!(
+        "Live survival snapshot {remote_snap_week} consistent (completed original_zat exact; surviving total within {UTXO_DRIFT_TOLERANCE_PCT:.2}% tolerance across {} cohorts)",
+        overlap_rows.len()
+    ))
+}
+
+// ---------------------------------------------------------------------------
+// Endpoint 17: GET /api/utxo-depth
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Deserialize)]
+struct RemoteUtxoDepthRow {
+    date: String,
+    depth_bucket: String,
+    total_zat: i64,
+    utxo_count: i64,
+}
+
+async fn verify_utxo_depth(
+    client: &reqwest::Client,
+    base: &str,
+    store: &Store,
+    opts: &VerifyOptions,
+) -> EndpointVerification {
+    const EP: &str = "/api/utxo-depth";
+    const CANONICAL_DEPTH_BUCKETS: [&str; 4] = ["coinbase", "1 hop", "2-3 hops", "4+ hops"];
+
+    let remote: Vec<RemoteUtxoDepthRow> = match fetch_optional_json(client, base, EP).await {
+        OptionalFetch::Ok(v) => v,
+        OptionalFetch::NotFound => {
+            return EndpointAcc::finish_skip(EP, "Endpoint not exposed by target (HTTP 404)".into());
+        }
+        OptionalFetch::Err(e) => return EndpointAcc::finish_fail(EP, format!("fetch failed: {e}")),
+    };
+
+    let mut acc = EndpointAcc::new(EP, opts);
+
+    // 1. Structural invariants: canonical bucket names and non-negative values/counts.
+    for r in &remote {
+        if !CANONICAL_DEPTH_BUCKETS.contains(&r.depth_bucket.as_str()) {
+            acc.checked_items += 1;
+            acc.push_diff(
+                format!("{}[{}]", r.date, r.depth_bucket),
+                "depth_bucket",
+                "one of coinbase, 1 hop, 2-3 hops, 4+ hops",
+                r.depth_bucket.clone(),
+                None,
+            );
+        }
+        if r.total_zat < 0 || r.utxo_count < 0 {
+            acc.checked_items += 1;
+            acc.push_diff(
+                format!("{}[{}]", r.date, r.depth_bucket),
+                "non_negative",
+                "total_zat >= 0 && utxo_count >= 0",
+                format!("total_zat={}, utxo_count={}", r.total_zat, r.utxo_count),
+                None,
+            );
+        }
+    }
+
+    let from_opt = opts.from_date.clone();
+    let to_opt = opts.to_date.clone();
+    let (local, daily_transparent, has_genesis_history) = match db(store, move |s| {
+        let depth = s.get_utxo_depth(from_opt.as_deref(), to_opt.as_deref())?;
+        let daily_t: HashMap<String, i64> = s
+            .get_daily_stats(from_opt.as_deref(), to_opt.as_deref())?
+            .into_iter()
+            .filter(|d| d.end_pools.transparent_zat > 0)
+            .map(|d| (d.date, d.end_pools.transparent_zat))
+            .collect();
+        let has_genesis = s.min_max_block_height()?.is_some_and(|(lo, _)| lo == 1);
+        Ok((depth, daily_t, has_genesis))
+    })
+    .await
+    {
+        Ok(v) => v,
+        Err(e) => return EndpointAcc::finish_fail(EP, format!("local query failed: {e}")),
+    };
+
+    if local.is_empty() || remote.is_empty() {
+        if acc.total_mismatches > 0 {
+            return acc.finish(String::new());
+        }
+        return EndpointAcc::finish_skip(
+            EP,
+            "No local utxo_depth_cohorts cached; run 'zecstats_core sync --depth' first".into(),
+        );
+    }
+
+    let remote_max = remote.iter().map(|r| r.date.as_str()).max();
+    let local_max = local.iter().map(|r| r.date.as_str()).max();
+
+    let mut remote_by_date: BTreeMap<&str, HashMap<&str, &RemoteUtxoDepthRow>> = BTreeMap::new();
+    for r in &remote {
+        remote_by_date
+            .entry(r.date.as_str())
+            .or_default()
+            .insert(r.depth_bucket.as_str(), r);
+    }
+    let mut local_by_date: BTreeMap<&str, HashMap<&str, &crate::store::UtxoDepthRow>> =
+        BTreeMap::new();
+    for l in &local {
+        local_by_date
+            .entry(l.date.as_str())
+            .or_default()
+            .insert(l.depth_bucket.as_str(), l);
+    }
+
+    // 2. Overlapping completed dates (< min(remote_max, local_max)):
+    //    Check per-bucket total_zat within 1.0% intra-day churn tolerance (or
+    //    exact if equal) AND daily total sum within 0.5% (`UTXO_DRIFT_TOLERANCE_PCT`).
+    let mut compared_hist_buckets = 0usize;
+    let mut compared_hist_dates = 0usize;
+    for (&date, r_buckets) in &remote_by_date {
+        if !is_completed_overlap_date(date, remote_max, local_max, None, opts) {
+            continue;
+        }
+        let Some(l_buckets) = local_by_date.get(date) else {
+            continue;
+        };
+
+        let mut r_day_sum: i128 = 0;
+        let mut l_day_sum: i128 = 0;
+        for &bucket in &CANONICAL_DEPTH_BUCKETS {
+            let r_row = r_buckets.get(bucket).copied();
+            let l_row = l_buckets.get(bucket).copied();
+            if let Some(r) = r_row {
+                r_day_sum += r.total_zat as i128;
+            }
+            if let Some(l) = l_row {
+                l_day_sum += l.total_zat as i128;
+            }
+            if let (Some(r), Some(l)) = (r_row, l_row) {
+                acc.checked_items += 1;
+                compared_hist_buckets += 1;
+                let scope = format!("{date}[{bucket}]");
+                let ok = if l.total_zat == r.total_zat {
+                    true
+                } else {
+                    acc.check_rel_f64(
+                        &scope,
+                        "total_zat",
+                        l.total_zat as f64,
+                        r.total_zat as f64,
+                        UTXO_DEPTH_BUCKET_REL_TOL,
+                    )
+                };
+                if ok {
+                    acc.matched_items += 1;
+                }
+            }
+        }
+
+        acc.checked_items += 1;
+        compared_hist_dates += 1;
+        let diff = (r_day_sum - l_day_sum).abs();
+        let drift_pct = if l_day_sum > 0 {
+            (diff as f64 / l_day_sum as f64) * 100.0
+        } else if diff == 0 {
+            0.0
+        } else {
+            100.0
+        };
+        if drift_pct <= UTXO_DRIFT_TOLERANCE_PCT {
+            acc.matched_items += 1;
+        } else {
+            acc.push_diff(
+                date,
+                "daily_total_zat",
+                l_day_sum.to_string(),
+                r_day_sum.to_string(),
+                Some(format!("{:+} ({drift_pct:.4}%)", r_day_sum - l_day_sum)),
+            );
+        }
+    }
+
+    // 3. Live edge date conservation check (within 0.5%): compare remote live
+    //    edge total against local transparent supply (when full-history daily
+    //    stats are available) or local live edge depth total.
+    let mut edge_checked = 0usize;
+    if let Some(rm) = remote_max
+        && date_in_filter(rm, opts)
+        && let Some(r_buckets) = remote_by_date.get(rm)
+    {
+        let r_sum: i128 = r_buckets.values().map(|r| r.total_zat as i128).sum();
+        let target_opt: Option<(i128, &'static str)> = if has_genesis_history {
+            daily_transparent
+                .get(rm)
+                .map(|&t| (t as i128, "edge_transparent_supply_zat"))
+                .or_else(|| {
+                    local_by_date.get(rm).map(|lb| {
+                        (
+                            lb.values().map(|l| l.total_zat as i128).sum(),
+                            "edge_total_depth_zat",
+                        )
+                    })
+                })
+        } else {
+            local_by_date.get(rm).map(|lb| {
+                (
+                    lb.values().map(|l| l.total_zat as i128).sum(),
+                    "edge_total_depth_zat",
+                )
+            })
+        };
+
+        if let Some((target_sum, field_name)) = target_opt {
+            acc.checked_items += 1;
+            edge_checked += 1;
+            let diff = (r_sum - target_sum).abs();
+            let drift_pct = if target_sum > 0 {
+                (diff as f64 / target_sum as f64) * 100.0
+            } else if diff == 0 {
+                0.0
+            } else {
+                100.0
+            };
+            if drift_pct <= UTXO_DRIFT_TOLERANCE_PCT {
+                acc.matched_items += 1;
+            } else {
+                acc.push_diff(
+                    rm,
+                    field_name,
+                    target_sum.to_string(),
+                    r_sum.to_string(),
+                    Some(format!("{:+} ({drift_pct:.4}%)", r_sum - target_sum)),
+                );
+            }
+        }
+    }
+
+    if compared_hist_dates == 0 && edge_checked == 0 && acc.total_mismatches == 0 {
+        return EndpointAcc::finish_skip(
+            EP,
+            "No overlapping utxo_depth_cohorts dates; run 'zecstats_core sync --depth' first"
+                .into(),
+        );
+    }
+
+    if compared_hist_dates > 0 {
+        acc.finish(format!(
+            "UTXO depth consistent across {compared_hist_dates} overlapping date(s) ({compared_hist_buckets} buckets within {:.1}% intra-day churn; daily totals & edge within {UTXO_DRIFT_TOLERANCE_PCT:.2}%)",
+            UTXO_DEPTH_BUCKET_REL_TOL * 100.0
+        ))
+    } else {
+        acc.finish(format!(
+            "Live edge UTXO depth snapshot consistent within {UTXO_DRIFT_TOLERANCE_PCT:.2}% tolerance across {edge_checked} date(s)"
+        ))
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Endpoint 18: GET /api/tx-values?class=transparent
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Deserialize)]
+struct RemoteTxValueDay {
+    date: String,
+    #[serde(alias = "tx_count")]
+    count: i64,
+    total_zat: i64,
+    min_zat: i64,
+    p10_zat: i64,
+    p25_zat: i64,
+    p50_zat: i64,
+    p75_zat: i64,
+    p90_zat: i64,
+    p95_zat: i64,
+    p99_zat: i64,
+    p999_zat: i64,
+    max_zat: i64,
+    top_value_zat: i64,
+    top_value_count: i64,
+}
+
+#[derive(Debug, Deserialize)]
+struct RemoteTxValues {
+    #[serde(default)]
+    days: Vec<RemoteTxValueDay>,
+    #[serde(default)]
+    built_through: Option<String>,
+}
+
+async fn verify_tx_values(
+    client: &reqwest::Client,
+    base: &str,
+    store: &Store,
+    tx_val_incomplete_min: Option<&str>,
+    opts: &VerifyOptions,
+) -> EndpointVerification {
+    const EP: &str = "/api/tx-values?class=transparent";
+    let path = "/api/tx-values?class=transparent&days=4000";
+    let remote: RemoteTxValues = match fetch_optional_json(client, base, path).await {
+        OptionalFetch::Ok(v) => v,
+        OptionalFetch::NotFound => {
+            return EndpointAcc::finish_skip(EP, "Endpoint not exposed by target (HTTP 404)".into());
+        }
+        OptionalFetch::Err(e) => return EndpointAcc::finish_fail(EP, format!("fetch failed: {e}")),
+    };
+
+    let mut acc = EndpointAcc::new(EP, opts);
+
+    // Structural check: monotone percentiles on every remote day.
+    for r in &remote.days {
+        let monotone = r.count >= 0
+            && r.total_zat >= 0
+            && r.top_value_zat >= 0
+            && r.top_value_count >= 0
+            && 0 <= r.min_zat
+            && r.min_zat <= r.p10_zat
+            && r.p10_zat <= r.p25_zat
+            && r.p25_zat <= r.p50_zat
+            && r.p50_zat <= r.p75_zat
+            && r.p75_zat <= r.p90_zat
+            && r.p90_zat <= r.p95_zat
+            && r.p95_zat <= r.p99_zat
+            && r.p99_zat <= r.p999_zat
+            && r.p999_zat <= r.max_zat;
+        if !monotone {
+            acc.checked_items += 1;
+            acc.push_diff(
+                &r.date,
+                "percentile_monotonicity",
+                "0<=min<=p10<=p25<=p50<=p75<=p90<=p95<=p99<=p999<=max",
+                format!(
+                    "{},{},{},{},{},{},{},{},{},{}",
+                    r.min_zat,
+                    r.p10_zat,
+                    r.p25_zat,
+                    r.p50_zat,
+                    r.p75_zat,
+                    r.p90_zat,
+                    r.p95_zat,
+                    r.p99_zat,
+                    r.p999_zat,
+                    r.max_zat
+                ),
+                None,
+            );
+        }
+    }
+
+    let from_opt = opts.from_date.clone();
+    let to_opt = opts.to_date.clone();
+    let local = match db(store, move |s| {
+        s.get_tx_value_daily(Some("transparent"), from_opt.as_deref(), to_opt.as_deref())
+    })
+    .await
+    {
+        Ok(v) => v,
+        Err(e) => return EndpointAcc::finish_fail(EP, format!("local query failed: {e}")),
+    };
+
+    if local.is_empty() || remote.days.is_empty() {
+        if acc.total_mismatches > 0 {
+            return acc.finish(String::new());
+        }
+        return EndpointAcc::finish_skip(
+            EP,
+            "No local tx_value_daily cached; run 'zecstats_core sync --tx-values' first".into(),
+        );
+    }
+
+    let local_scanned_time = local_cursor_scanned_time(store, CURSOR_TX_VALUES).await;
+    let remote_raw_max = remote
+        .built_through
+        .as_deref()
+        .or_else(|| remote.days.iter().map(|r| r.date.as_str()).max());
+    let local_max = local.iter().map(|d| d.date.as_str()).max();
+    // `/api/tx-values` on zecstats.com excludes today (`to_exclusive: today`),
+    // so only drop `remote_raw_max` when it reaches or exceeds `local_max`
+    // (live today); otherwise yesterday's completed day is preserved.
+    let remote_edge_max = match (remote_raw_max, local_max) {
+        (Some(rm), Some(lm)) if rm >= lm => Some(rm),
+        (Some(rm), None) => Some(rm),
+        _ => None,
+    };
+    let local_map: HashMap<&str, &crate::store::TxValueDailyRow> =
+        local.iter().map(|d| (d.date.as_str(), d)).collect();
+
+    let mut compared = 0usize;
+    for r in &remote.days {
+        if !is_completed_overlap_date(
+            &r.date,
+            remote_edge_max,
+            local_max,
+            tx_val_incomplete_min,
+            opts,
+        ) {
+            continue;
+        }
+        if let Some(st) = local_scanned_time
+            && day_end_ts(&r.date).is_none_or(|end| end > st)
+        {
+            continue;
+        }
+        let Some(l) = local_map.get(r.date.as_str()) else {
+            continue;
+        };
+
+        acc.checked_items += 1;
+        compared += 1;
+        let d = r.date.as_str();
+        let mut ok = true;
+        ok &= acc.check_eq_i64(d, "count", l.tx_count, r.count);
+        ok &= acc.check_eq_i64(d, "total_zat", l.total_zat, r.total_zat);
+        ok &= acc.check_eq_i64(d, "min_zat", l.min_zat, r.min_zat);
+        ok &= acc.check_eq_i64(d, "p10_zat", l.p10_zat, r.p10_zat);
+        ok &= acc.check_eq_i64(d, "p25_zat", l.p25_zat, r.p25_zat);
+        ok &= acc.check_eq_i64(d, "p50_zat", l.p50_zat, r.p50_zat);
+        ok &= acc.check_eq_i64(d, "p75_zat", l.p75_zat, r.p75_zat);
+        ok &= acc.check_eq_i64(d, "p90_zat", l.p90_zat, r.p90_zat);
+        ok &= acc.check_eq_i64(d, "p95_zat", l.p95_zat, r.p95_zat);
+        ok &= acc.check_eq_i64(d, "p99_zat", l.p99_zat, r.p99_zat);
+        ok &= acc.check_eq_i64(d, "p999_zat", l.p999_zat, r.p999_zat);
+        ok &= acc.check_eq_i64(d, "max_zat", l.max_zat, r.max_zat);
+        ok &= acc.check_eq_i64(d, "top_value_zat", l.top_value_zat, r.top_value_zat);
+        ok &= acc.check_eq_i64(d, "top_value_count", l.top_value_count, r.top_value_count);
+        if ok {
+            acc.matched_items += 1;
+        }
+    }
+
+    if compared == 0 && acc.total_mismatches == 0 {
+        return EndpointAcc::finish_skip(
+            EP,
+            "No overlapping completed tx_value_daily days; run 'zecstats_core sync --tx-values' first".into(),
+        );
+    }
+
+    acc.finish(format!(
+        "Exact 14-column transparent tx-value distribution match across {compared} completed day(s)"
+    ))
+}
+
+// ---------------------------------------------------------------------------
+// Endpoint 19: GET /api/activity?window=daily
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Deserialize, Default)]
+struct RemoteActivityWindowTotal {
+    #[serde(default)]
+    value_zat: i64,
+    #[serde(default)]
+    count: i64,
+}
+
+#[derive(Debug, Deserialize, Default)]
+struct RemoteActivityBucket {
+    #[serde(default)]
+    last_7d: RemoteActivityWindowTotal,
+    #[serde(default)]
+    prior_7d: RemoteActivityWindowTotal,
+    #[serde(default)]
+    last_30d: RemoteActivityWindowTotal,
+}
+
+#[derive(Debug, Deserialize, Default)]
+struct RemoteActivityBuckets {
+    #[serde(default)]
+    exchanges: RemoteActivityBucket,
+    #[serde(default)]
+    shielded_savings: RemoteActivityBucket,
+    #[serde(default)]
+    transient_transparent: RemoteActivityBucket,
+}
+
+#[derive(Debug, Deserialize)]
+struct RemoteActivitySeriesPoint {
+    date: String,
+    #[serde(default)]
+    exchanges_zat: i64,
+    #[serde(default)]
+    shielded_savings_zat: i64,
+    #[serde(default)]
+    transient_transparent_zat: i64,
+}
+
+#[derive(Debug, Deserialize, Default)]
+struct RemoteActivityStorage {
+    #[serde(default)]
+    long_term_zat: i64,
+}
+
+#[derive(Debug, Deserialize)]
+struct RemoteActivity {
+    #[serde(default)]
+    buckets: RemoteActivityBuckets,
+    #[serde(default)]
+    daily_series: Vec<RemoteActivitySeriesPoint>,
+    #[serde(default)]
+    storage: RemoteActivityStorage,
+}
+
+async fn verify_activity(
+    client: &reqwest::Client,
+    base: &str,
+    store: &Store,
+    activity_incomplete_min: Option<&str>,
+    opts: &VerifyOptions,
+) -> EndpointVerification {
+    const EP: &str = "/api/activity?window=daily";
+    let remote: RemoteActivity = match fetch_optional_json(client, base, EP).await {
+        OptionalFetch::Ok(v) => v,
+        OptionalFetch::NotFound => {
+            return EndpointAcc::finish_skip(EP, "Endpoint not exposed by target (HTTP 404)".into());
+        }
+        OptionalFetch::Err(e) => return EndpointAcc::finish_fail(EP, format!("fetch failed: {e}")),
+    };
+
+    let mut acc = EndpointAcc::new(EP, opts);
+
+    // Structural check: non-negative headline buckets, long_term_zat, and daily_series.
+    for (name, bucket) in [
+        ("exchanges", &remote.buckets.exchanges),
+        ("shielded_savings", &remote.buckets.shielded_savings),
+        (
+            "transient_transparent",
+            &remote.buckets.transient_transparent,
+        ),
+    ] {
+        for (win_name, w) in [
+            ("last_7d", &bucket.last_7d),
+            ("prior_7d", &bucket.prior_7d),
+            ("last_30d", &bucket.last_30d),
+        ] {
+            if w.value_zat < 0 || w.count < 0 {
+                acc.checked_items += 1;
+                acc.push_diff(
+                    format!("buckets.{name}"),
+                    win_name,
+                    "value_zat >= 0 && count >= 0",
+                    format!("value_zat={}, count={}", w.value_zat, w.count),
+                    None,
+                );
+            }
+        }
+    }
+    if remote.storage.long_term_zat < 0 {
+        acc.checked_items += 1;
+        acc.push_diff(
+            "storage",
+            "long_term_zat",
+            ">= 0",
+            remote.storage.long_term_zat.to_string(),
+            None,
+        );
+    }
+    for r in &remote.daily_series {
+        if r.exchanges_zat < 0 || r.shielded_savings_zat < 0 || r.transient_transparent_zat < 0 {
+            acc.checked_items += 1;
+            acc.push_diff(
+                &r.date,
+                "non_negative_series",
+                ">= 0",
+                format!(
+                    "exchanges={}, shielded_savings={}, transient_transparent={}",
+                    r.exchanges_zat, r.shielded_savings_zat, r.transient_transparent_zat
+                ),
+                None,
+            );
+        }
+    }
+
+    let local = match db(store, |s| s.load_activity_report("daily")).await {
+        Ok(v) => v,
+        Err(e) => return EndpointAcc::finish_fail(EP, format!("local query failed: {e}")),
+    };
+
+    if local.daily_series.is_empty() || remote.daily_series.is_empty() {
+        if acc.total_mismatches > 0 {
+            return acc.finish(String::new());
+        }
+        return EndpointAcc::finish_skip(
+            EP,
+            "No local activity_daily_rollup cached; run 'zecstats_core sync --activity' first"
+                .into(),
+        );
+    }
+
+    let local_scanned_time = local_cursor_scanned_time(store, CURSOR_ACTIVITY).await;
+    let remote_max = remote.daily_series.iter().map(|r| r.date.as_str()).max();
+    let local_max = local.daily_series.iter().map(|r| r.date.as_str()).max();
+    let local_map: HashMap<&str, &crate::store::ActivitySeriesPoint> = local
+        .daily_series
+        .iter()
+        .map(|p| (p.date.as_str(), p))
+        .collect();
+
+    let mut compared = 0usize;
+    for r in &remote.daily_series {
+        if !is_completed_overlap_date(
+            &r.date,
+            remote_max,
+            local_max,
+            activity_incomplete_min,
+            opts,
+        ) {
+            continue;
+        }
+        if let Some(st) = local_scanned_time
+            && day_end_ts(&r.date).is_none_or(|end| end > st)
+        {
+            continue;
+        }
+        let Some(l) = local_map.get(r.date.as_str()) else {
+            continue;
+        };
+
+        acc.checked_items += 1;
+        compared += 1;
+        let d = r.date.as_str();
+        let mut ok = true;
+        ok &= acc.check_eq_i64(d, "exchanges_zat", l.exchanges_zat, r.exchanges_zat);
+        ok &= acc.check_eq_i64(
+            d,
+            "shielded_savings_zat",
+            l.shielded_savings_zat,
+            r.shielded_savings_zat,
+        );
+        ok &= acc.check_eq_i64(
+            d,
+            "transient_transparent_zat",
+            l.transient_transparent_zat,
+            r.transient_transparent_zat,
+        );
+        if ok {
+            acc.matched_items += 1;
+        }
+    }
+
+    if compared == 0 && acc.total_mismatches == 0 {
+        return EndpointAcc::finish_skip(
+            EP,
+            "No overlapping completed activity_daily_rollup dates; run 'zecstats_core sync --activity' first".into(),
+        );
+    }
+
+    acc.finish(format!(
+        "Exact match across {compared} completed daily activity rollup day(s)"
+    ))
+}
+
+// ---------------------------------------------------------------------------
+// Endpoint 20: GET /api/largest-wallets
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Deserialize)]
+struct RemoteLargestWalletRow {
+    address: String,
+    #[serde(default)]
+    balance_zat: i64,
+    #[serde(default)]
+    utxo_count: i64,
+    // External attribution fields (`label`, `category`, `confidence`, `source`)
+    // are deliberately ignored: only pure-node addresses & balances are verified.
+}
+
+#[derive(Debug, Deserialize)]
+struct RemoteLargestWallets {
+    #[serde(default)]
+    current_transparent_zat: i64,
+    #[serde(default)]
+    top20_zat: i64,
+    #[serde(default)]
+    wallets: Vec<RemoteLargestWalletRow>,
+}
+
+async fn verify_largest_wallets(
+    client: &reqwest::Client,
+    base: &str,
+    store: &Store,
+    node_tip_height: u64,
+    opts: &VerifyOptions,
+) -> EndpointVerification {
+    const EP: &str = "/api/largest-wallets";
+    let remote: RemoteLargestWallets = match fetch_optional_json(client, base, EP).await {
+        OptionalFetch::Ok(v) => v,
+        OptionalFetch::NotFound => {
+            return EndpointAcc::finish_skip(EP, "Endpoint not exposed by target (HTTP 404)".into());
+        }
+        OptionalFetch::Err(e) => return EndpointAcc::finish_fail(EP, format!("fetch failed: {e}")),
+    };
+
+    let mut acc = EndpointAcc::new(EP, opts);
+
+    // Structural checks: non-negative balances, descending balance_zat sort,
+    // top20_zat == sum(first 20), and current_transparent_zat >= top20_zat.
+    for w in &remote.wallets {
+        if w.balance_zat < 0 || w.utxo_count < 0 {
+            acc.checked_items += 1;
+            acc.push_diff(
+                &w.address,
+                "non_negative",
+                "balance_zat >= 0 && utxo_count >= 0",
+                format!("balance_zat={}, utxo_count={}", w.balance_zat, w.utxo_count),
+                None,
+            );
+        }
+    }
+    for pair in remote.wallets.windows(2) {
+        if pair[1].balance_zat > pair[0].balance_zat {
+            acc.checked_items += 1;
+            acc.push_diff(
+                &pair[1].address,
+                "descending_order",
+                format!("<= {}", pair[0].balance_zat),
+                pair[1].balance_zat.to_string(),
+                None,
+            );
+            break;
+        }
+    }
+    let sum_top20_i128: i128 = remote
+        .wallets
+        .iter()
+        .take(20)
+        .map(|w| w.balance_zat as i128)
+        .sum();
+    let sum_top20 = sum_top20_i128.clamp(i64::MIN as i128, i64::MAX as i128) as i64;
+    if remote.top20_zat != sum_top20 {
+        acc.checked_items += 1;
+        acc.check_eq_i64("summary", "top20_zat", sum_top20, remote.top20_zat);
+    }
+    if (remote.current_transparent_zat > 0 || remote.top20_zat > 0)
+        && remote.current_transparent_zat < remote.top20_zat
+    {
+        acc.checked_items += 1;
+        acc.push_diff(
+            "summary",
+            "current_transparent_zat >= top20_zat",
+            format!(">= {}", remote.top20_zat),
+            remote.current_transparent_zat.to_string(),
+            Some(format!("{:+}", remote.current_transparent_zat - remote.top20_zat)),
+        );
+    }
+
+    let (local_report, utxo_cursor) = match db(store, |s| {
+        Ok((s.load_largest_wallets(50)?, s.get_cursor(CURSOR_UTXO)?))
+    })
+    .await
+    {
+        Ok(v) => v,
+        Err(e) => return EndpointAcc::finish_fail(EP, format!("local query failed: {e}")),
+    };
+
+    if local_report.wallets.is_empty() {
+        if acc.total_mismatches > 0 {
+            return acc.finish(String::new());
+        }
+        return EndpointAcc::finish_skip(
+            EP,
+            "No local largest_wallets cached; run 'zecstats_core sync --utxo --largest-wallets' first"
+                .into(),
+        );
+    }
+
+    let near_tip = utxo_cursor.is_some_and(|uh| {
+        node_tip_height.saturating_sub(uh.max(0) as u64) <= LARGEST_WALLETS_TIP_LAG_BLOCKS
+    });
+    if !near_tip {
+        if acc.total_mismatches > 0 {
+            return acc.finish(String::new());
+        }
+        return EndpointAcc::finish_skip(
+            EP,
+            match utxo_cursor {
+                Some(uh) => {
+                    let lag = node_tip_height.saturating_sub(uh.max(0) as u64);
+                    format!(
+                        "Local utxo_cursor ({uh}) is {lag} blocks behind tip ({node_tip_height}); run 'zecstats_core sync --utxo --largest-wallets' first"
+                    )
+                }
+                None => "Local utxo_cursor is not set; run 'zecstats_core sync --utxo --largest-wallets' first".into(),
+            },
+        );
+    }
+
+    let local_top20: i64 = local_report
+        .wallets
+        .iter()
+        .take(20)
+        .map(|w| w.balance_zat as i128)
+        .sum::<i128>()
+        .clamp(i64::MIN as i128, i64::MAX as i128) as i64;
+
+    acc.checked_items += 1;
+    let mut ok = true;
+    ok &= acc.check_rel_f64(
+        "top20",
+        "top20_zat",
+        local_top20 as f64,
+        remote.top20_zat as f64,
+        LARGEST_WALLETS_REL_TOL,
+    );
+
+    let local_addrs: BTreeSet<&str> = local_report
+        .wallets
+        .iter()
+        .map(|w| w.address.as_str())
+        .collect();
+    let remote_addrs: BTreeSet<&str> = remote
+        .wallets
+        .iter()
+        .map(|w| w.address.as_str())
+        .collect();
+    let overlap_count = local_addrs.intersection(&remote_addrs).count();
+    if !remote_addrs.is_empty() && overlap_count == 0 {
+        ok = false;
+        acc.push_diff(
+            "wallets",
+            "address_overlap",
+            ">= 1 overlapping transparent address",
+            "0",
+            None,
+        );
+    }
+
+    if ok {
+        acc.matched_items += 1;
+    }
+
+    acc.finish(format!(
+        "Largest wallets valid (top20 within {:.0}% tolerance; {overlap_count} overlapping address(es), external labels ignored)",
+        LARGEST_WALLETS_REL_TOL * 100.0
+    ))
+}
+
+// ---------------------------------------------------------------------------
+// Endpoint 21: GET /api/inflation (Orchard Turnstile Forensics)
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Deserialize)]
+struct RemoteInflationTurnstile {
+    min_balance_zec: f64,
+    ever_negative: bool,
+    reconcile_gap_zec: f64,
+}
+
+#[derive(Debug, Deserialize)]
+struct RemoteInflationIndex {
+    isi: f64,
+}
+
+#[derive(Debug, Deserialize)]
+struct RemoteInflationLag {
+    lag: i64,
+}
+
+#[derive(Debug, Deserialize)]
+struct RemoteInflationMasking {
+    #[serde(default)]
+    lag_profile: Vec<RemoteInflationLag>,
+}
+
+#[derive(Debug, Deserialize)]
+struct RemoteInflationBenfordDigit {
+    digit: u8,
+    observed: f64,
+    expected: f64,
+}
+
+#[derive(Debug, Deserialize)]
+struct RemoteInflationBenford {
+    mad: f64,
+    #[serde(default)]
+    digits: Vec<RemoteInflationBenfordDigit>,
+}
+
+#[derive(Debug, Deserialize)]
+struct RemoteInflation {
+    turnstile: RemoteInflationTurnstile,
+    index: RemoteInflationIndex,
+    masking: RemoteInflationMasking,
+    benford: RemoteInflationBenford,
+}
+
+async fn verify_inflation(
+    client: &reqwest::Client,
+    base: &str,
+    store: &Store,
+    node_tip_height: u64,
+    opts: &VerifyOptions,
+) -> EndpointVerification {
+    const EP: &str = "/api/inflation";
+    let remote: RemoteInflation = match fetch_optional_json(client, base, EP).await {
+        OptionalFetch::Ok(v) => v,
+        OptionalFetch::NotFound => {
+            return EndpointAcc::finish_skip(EP, "Endpoint not exposed by target (HTTP 404)".into());
+        }
+        OptionalFetch::Err(e) => return EndpointAcc::finish_fail(EP, format!("fetch failed: {e}")),
+    };
+
+    let (min_max, local_report) = match db(store, move |s| {
+        let mm = s.min_max_block_height()?;
+        let rep = if mm.is_some_and(|(lo, hi)| {
+            lo > 0
+                && lo <= NU5_HEIGHT
+                && node_tip_height.saturating_sub(hi.max(0) as u64)
+                    <= LARGEST_WALLETS_TIP_LAG_BLOCKS
+        }) {
+            Some(s.load_orchard_forensics()?)
+        } else {
+            None
+        };
+        Ok((mm, rep))
+    })
+    .await
+    {
+        Ok(v) => v,
+        Err(e) => return EndpointAcc::finish_fail(EP, format!("local query failed: {e}")),
+    };
+
+    let mut acc = EndpointAcc::new(EP, opts);
+
+    // Structural checks: Benford 9 digits (1..=9), ISI in 0..=100,
+    // lag_profile len == 15 covering -7..=7, and turnstile.ever_negative.
+    if remote.benford.digits.len() != 9 {
+        acc.checked_items += 1;
+        acc.push_diff(
+            "benford",
+            "digits.len",
+            "9",
+            remote.benford.digits.len().to_string(),
+            None,
+        );
+    } else {
+        for (idx, d) in remote.benford.digits.iter().enumerate() {
+            let expected_digit = (idx + 1) as u8;
+            if d.digit != expected_digit
+                || !d.observed.is_finite()
+                || !(0.0..=1.0).contains(&d.observed)
+                || !d.expected.is_finite()
+                || !(0.0..=1.0).contains(&d.expected)
+            {
+                acc.checked_items += 1;
+                acc.push_diff(
+                    format!("benford.digits[{idx}]"),
+                    "digit_bounds",
+                    format!("digit={expected_digit}, observed/expected in [0,1]"),
+                    format!(
+                        "digit={}, observed={}, expected={}",
+                        d.digit, d.observed, d.expected
+                    ),
+                    None,
+                );
+            }
+        }
+    }
+    if !remote.benford.mad.is_finite() || remote.benford.mad < 0.0 {
+        acc.checked_items += 1;
+        acc.push_diff(
+            "benford",
+            "mad",
+            "finite >= 0.0",
+            format!("{}", remote.benford.mad),
+            None,
+        );
+    }
+
+    if !remote.index.isi.is_finite() || !(0.0..=100.0).contains(&remote.index.isi) {
+        acc.checked_items += 1;
+        acc.push_diff(
+            "index",
+            "isi",
+            "0.0..=100.0",
+            format!("{}", remote.index.isi),
+            None,
+        );
+    }
+
+    let expected_lags: Vec<i64> = (-7..=7).collect();
+    let actual_lags: Vec<i64> = remote.masking.lag_profile.iter().map(|p| p.lag).collect();
+    if actual_lags != expected_lags {
+        acc.checked_items += 1;
+        acc.push_diff(
+            "masking",
+            "lag_profile",
+            "15 lags covering -7..=7",
+            format!("len={} ({:?})", actual_lags.len(), actual_lags),
+            None,
+        );
+    }
+
+    let Some(local) = local_report else {
+        if remote.turnstile.ever_negative {
+            acc.checked_items += 1;
+            acc.push_diff(
+                "turnstile",
+                "ever_negative",
+                "false",
+                "true",
+                None,
+            );
+        }
+        if acc.total_mismatches > 0 {
+            return acc.finish(String::new());
+        }
+        let note = match min_max {
+            Some((lo, hi)) if lo > 0 && lo <= NU5_HEIGHT => {
+                let lag = node_tip_height.saturating_sub(hi.max(0) as u64);
+                format!(
+                    "Remote /api/inflation structural invariants valid, but local block_stats max height ({hi}) is {lag} blocks behind tip ({node_tip_height}); sync closer to tip (<= {LARGEST_WALLETS_TIP_LAG_BLOCKS} blocks) to cross-verify"
+                )
+            }
+            _ => {
+                let min_h = min_max.map(|(lo, _)| lo).unwrap_or(0);
+                format!(
+                    "Remote /api/inflation structural invariants valid, but local block_stats starts at height {min_h} (after NU5_HEIGHT {NU5_HEIGHT}); sync from NU5 to tip to cross-verify"
+                )
+            }
+        };
+        return EndpointAcc::finish_skip(EP, note);
+    };
+
+    acc.checked_items += 1;
+    let mut ok = true;
+    if remote.turnstile.ever_negative != local.turnstile.ever_negative {
+        ok = false;
+        acc.push_diff(
+            "turnstile",
+            "ever_negative",
+            local.turnstile.ever_negative.to_string(),
+            remote.turnstile.ever_negative.to_string(),
+            None,
+        );
+    }
+    ok &= acc.check_abs_f64(
+        "turnstile",
+        "min_balance_zec",
+        local.turnstile.min_balance_zec,
+        remote.turnstile.min_balance_zec,
+        INFLATION_ZEC_ABS_TOL,
+    );
+    ok &= acc.check_abs_f64(
+        "turnstile",
+        "reconcile_gap_zec",
+        local.turnstile.reconcile_gap_zec,
+        remote.turnstile.reconcile_gap_zec,
+        INFLATION_ZEC_ABS_TOL,
+    );
+    ok &= acc.check_abs_f64(
+        "benford",
+        "mad",
+        local.benford.mad,
+        remote.benford.mad,
+        INFLATION_MAD_ABS_TOL,
+    );
+    ok &= acc.check_abs_f64(
+        "index",
+        "isi",
+        local.index.isi,
+        remote.index.isi,
+        INFLATION_ISI_TOL,
+    );
+    if ok {
+        acc.matched_items += 1;
+    }
+
+    acc.finish(format!(
+        "Orchard turnstile forensics match (min_balance={:.4} ZEC, gap={:.4} ZEC, MAD={:.5}, ISI={:.2})",
+        remote.turnstile.min_balance_zec,
+        remote.turnstile.reconcile_gap_zec,
+        remote.benford.mad,
+        remote.index.isi
+    ))
+}
+
+// ---------------------------------------------------------------------------
+// Endpoint 22: GET /privacy-suggestions.json
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Deserialize)]
+struct RemotePrivacySuggestionItem {
+    amount: f64,
+    count: i64,
+    rank: usize,
+}
+
+#[derive(Debug, Deserialize)]
+struct RemotePrivacyBucket {
+    #[serde(default, alias = "label")]
+    range: String,
+    #[serde(default)]
+    shield: Vec<RemotePrivacySuggestionItem>,
+    #[serde(default)]
+    deshield: Vec<RemotePrivacySuggestionItem>,
+}
+
+#[derive(Debug, Deserialize, Default)]
+struct RemotePrivacyTotals {
+    #[serde(default)]
+    shield_txs: Option<i64>,
+    #[serde(default)]
+    deshield_txs: Option<i64>,
+}
+
+#[derive(Debug, Deserialize)]
+struct RemotePrivacySuggestions {
+    #[serde(default)]
+    status: Option<String>,
+    #[serde(default)]
+    shield_total: Option<i64>,
+    #[serde(default)]
+    deshield_total: Option<i64>,
+    #[serde(default)]
+    totals: Option<RemotePrivacyTotals>,
+    #[serde(default)]
+    buckets: Vec<RemotePrivacyBucket>,
+}
+
+async fn verify_privacy_suggestions(
+    client: &reqwest::Client,
+    base: &str,
+    store: &Store,
+    node_tip_height: u64,
+    opts: &VerifyOptions,
+) -> EndpointVerification {
+    const EP: &str = "/privacy-suggestions.json";
+    let remote: RemotePrivacySuggestions = match fetch_optional_json(client, base, EP).await {
+        OptionalFetch::Ok(v) => v,
+        OptionalFetch::NotFound => {
+            return EndpointAcc::finish_skip(EP, "Endpoint not exposed by target (HTTP 404)".into());
+        }
+        OptionalFetch::Err(e) => return EndpointAcc::finish_fail(EP, format!("fetch failed: {e}")),
+    };
+
+    if remote.buckets.is_empty() && remote.status.as_deref() == Some("computing") {
+        return EndpointAcc::finish_skip(
+            EP,
+            "Remote /privacy-suggestions.json cache is warming (status='computing')".into(),
+        );
+    }
+
+    let mut acc = EndpointAcc::new(EP, opts);
+
+    if remote.buckets.len() != 5 {
+        acc.checked_items += 1;
+        acc.push_diff(
+            "buckets",
+            "len",
+            "5",
+            remote.buckets.len().to_string(),
+            None,
+        );
+        return acc.finish(String::new());
+    }
+
+    for (b_idx, bucket) in remote.buckets.iter().enumerate() {
+        acc.checked_items += 1;
+        let label = if bucket.range.is_empty() {
+            format!("bucket[{b_idx}]")
+        } else {
+            bucket.range.clone()
+        };
+        let mut ok = true;
+
+        for (dir, list) in [("shield", &bucket.shield), ("deshield", &bucket.deshield)] {
+            for (idx, item) in list.iter().enumerate() {
+                if !item.amount.is_finite() || item.amount <= 0.0 {
+                    ok = false;
+                    acc.push_diff(
+                        format!("{label}.{dir}[{idx}]"),
+                        "amount",
+                        "> 0.0",
+                        format!("{}", item.amount),
+                        None,
+                    );
+                }
+                if item.count < 0 {
+                    ok = false;
+                    acc.push_diff(
+                        format!("{label}.{dir}[{idx}]"),
+                        "count",
+                        ">= 0",
+                        item.count.to_string(),
+                        None,
+                    );
+                }
+                let expected_rank = idx + 1;
+                if item.rank != expected_rank {
+                    ok = false;
+                    acc.push_diff(
+                        format!("{label}.{dir}[{idx}]"),
+                        "rank",
+                        expected_rank.to_string(),
+                        item.rank.to_string(),
+                        None,
+                    );
+                }
+            }
+            for pair in list.windows(2) {
+                if pair[1].count > pair[0].count {
+                    ok = false;
+                    acc.push_diff(
+                        format!("{label}.{dir}"),
+                        "descending_count_order",
+                        format!("<= {}", pair[0].count),
+                        pair[1].count.to_string(),
+                        None,
+                    );
+                    break;
+                }
+            }
+        }
+
+        if ok {
+            acc.matched_items += 1;
+        }
+    }
+
+    // Cross-check against local streaming privacy suggestions whenever local
+    // block_stats covers genesis (1) through near-tip (`tip - LARGEST_WALLETS_TIP_LAG_BLOCKS`).
+    let local_opt = match db(store, move |s| {
+        let mm = s.min_max_block_height()?;
+        let covers_full = mm.is_some_and(|(lo, hi)| {
+            lo == 1
+                && node_tip_height.saturating_sub(hi.max(0) as u64)
+                    <= LARGEST_WALLETS_TIP_LAG_BLOCKS
+        });
+        if covers_full {
+            Ok(Some(s.load_privacy_suggestions(100)?))
+        } else {
+            Ok(None)
+        }
+    })
+    .await
+    {
+        Ok(v) => v,
+        Err(e) => return EndpointAcc::finish_fail(EP, format!("local query failed: {e}")),
+    };
+
+    if let Some(local) = local_opt {
+        let remote_shield_total = remote
+            .shield_total
+            .or_else(|| remote.totals.as_ref().and_then(|t| t.shield_txs))
+            .unwrap_or_else(|| {
+                remote
+                    .buckets
+                    .iter()
+                    .flat_map(|b| b.shield.iter())
+                    .map(|i| i.count)
+                    .sum()
+            });
+        let remote_deshield_total = remote
+            .deshield_total
+            .or_else(|| remote.totals.as_ref().and_then(|t| t.deshield_txs))
+            .unwrap_or_else(|| {
+                remote
+                    .buckets
+                    .iter()
+                    .flat_map(|b| b.deshield.iter())
+                    .map(|i| i.count)
+                    .sum()
+            });
+
+        acc.checked_items += 1;
+        let mut totals_ok = true;
+        if local.shield_total > 0 || remote_shield_total > 0 {
+            totals_ok &= acc.check_rel_f64(
+                "totals",
+                "shield_total",
+                local.shield_total as f64,
+                remote_shield_total as f64,
+                PRIVACY_SUGGESTIONS_REL_TOL,
+            );
+        }
+        if local.deshield_total > 0 || remote_deshield_total > 0 {
+            totals_ok &= acc.check_rel_f64(
+                "totals",
+                "deshield_total",
+                local.deshield_total as f64,
+                remote_deshield_total as f64,
+                PRIVACY_SUGGESTIONS_REL_TOL,
+            );
+        }
+        if totals_ok {
+            acc.matched_items += 1;
+        }
+
+        // Cross-check rank-1 bucket leaders whenever local has a clear leader
+        // (> 2% margin over runner-up, accounting for 6h remote cache TTL).
+        for (b_idx, (l_bucket, r_bucket)) in
+            local.buckets.iter().zip(remote.buckets.iter()).enumerate()
+        {
+            let label = if r_bucket.range.is_empty() {
+                format!("bucket[{b_idx}]")
+            } else {
+                r_bucket.range.clone()
+            };
+            for (dir, l_list, r_list) in [
+                ("shield", &l_bucket.shield, &r_bucket.shield),
+                ("deshield", &l_bucket.deshield, &r_bucket.deshield),
+            ] {
+                let (Some(l_top), Some(r_top)) = (l_list.first(), r_list.first()) else {
+                    continue;
+                };
+                if l_top.count <= 0 || r_top.count <= 0 {
+                    continue;
+                }
+                let runner_up = l_list.get(1).map(|i| i.count).unwrap_or(0);
+                let clear_lead = (l_top.count - runner_up) as f64
+                    > (l_top.count as f64 * PRIVACY_SUGGESTIONS_REL_TOL);
+                if clear_lead {
+                    acc.checked_items += 1;
+                    if (l_top.amount - r_top.amount).abs() <= 1e-9 {
+                        acc.matched_items += 1;
+                    } else {
+                        acc.push_diff(
+                            format!("{label}.{dir}"),
+                            "rank1_amount",
+                            format!("{}", l_top.amount),
+                            format!("{}", r_top.amount),
+                            None,
+                        );
+                    }
+                }
+            }
+        }
+
+        return acc.finish(format!(
+            "All 5 magnitude buckets valid and local genesis-to-tip totals & rank-1 leaders match within {:.0}% TTL tolerance",
+            PRIVACY_SUGGESTIONS_REL_TOL * 100.0
+        ));
+    }
+
+    acc.finish("All 5 magnitude buckets have non-negative counts and valid descending 1..=k ranks".into())
+}
+
+// ---------------------------------------------------------------------------
+// Endpoint 23: GET /api/realized (Hybrid On-Chain + ZEC/USD Price)
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Deserialize)]
+struct RemoteRealizedPoint {
+    date: String,
+    supply: f64,
+    realized_cap: f64,
+    realized_price: f64,
+    spot_price: f64,
+    market_cap: f64,
+    mvrv: f64,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(untagged)]
+enum RemoteRealized {
+    Bare(Vec<RemoteRealizedPoint>),
+    Wrapped { days: Vec<RemoteRealizedPoint> },
+}
+
+impl RemoteRealized {
+    fn into_days(self) -> Vec<RemoteRealizedPoint> {
+        match self {
+            Self::Bare(v) => v,
+            Self::Wrapped { days } => days,
+        }
+    }
+}
+
+async fn verify_realized(
+    client: &reqwest::Client,
+    base: &str,
+    store: &Store,
+    block_incomplete_min: Option<&str>,
+    opts: &VerifyOptions,
+) -> EndpointVerification {
+    const EP: &str = "/api/realized";
+    let remote = match fetch_optional_json::<RemoteRealized>(client, base, EP).await {
+        OptionalFetch::Ok(v) => v.into_days(),
+        OptionalFetch::NotFound => {
+            return EndpointAcc::finish_skip(EP, "Endpoint not exposed by target (HTTP 404)".into());
+        }
+        OptionalFetch::Err(e) => return EndpointAcc::finish_fail(EP, format!("fetch failed: {e}")),
+    };
+
+    let mut acc = EndpointAcc::new(EP, opts);
+
+    // Structural check on every remote row:
+    // supply > 0, realized_cap >= 0, mvrv >= 0, market_cap ≈ supply * spot_price.
+    for r in &remote {
+        if !r.supply.is_finite() || r.supply <= 0.0 {
+            acc.checked_items += 1;
+            acc.push_diff(&r.date, "supply", "> 0.0", format!("{}", r.supply), None);
+        }
+        if !r.realized_cap.is_finite() || r.realized_cap < 0.0 {
+            acc.checked_items += 1;
+            acc.push_diff(
+                &r.date,
+                "realized_cap",
+                ">= 0.0",
+                format!("{}", r.realized_cap),
+                None,
+            );
+        }
+        if !r.realized_price.is_finite() || r.realized_price < 0.0 {
+            acc.checked_items += 1;
+            acc.push_diff(
+                &r.date,
+                "realized_price",
+                ">= 0.0",
+                format!("{}", r.realized_price),
+                None,
+            );
+        }
+        if !r.mvrv.is_finite() || r.mvrv < 0.0 {
+            acc.checked_items += 1;
+            acc.push_diff(&r.date, "mvrv", ">= 0.0", format!("{}", r.mvrv), None);
+        }
+        let expected_mcap = r.supply * r.spot_price;
+        let scale = expected_mcap.abs().max(r.market_cap.abs()).max(1.0);
+        if !expected_mcap.is_finite()
+            || !r.market_cap.is_finite()
+            || (r.market_cap - expected_mcap).abs() > 1e-6 * scale
+        {
+            acc.checked_items += 1;
+            acc.push_diff(
+                &r.date,
+                "market_cap == supply * spot_price",
+                format!("{expected_mcap:.6}"),
+                format!("{:.6}", r.market_cap),
+                Some(format!("{:+.6}", r.market_cap - expected_mcap)),
+            );
+        }
+    }
+
+    let ((prices, price_source), daily, min_max) = match db(store, |s| {
+        Ok((
+            s.get_daily_price_map()?,
+            s.get_daily_stats(None, None)?,
+            s.min_max_block_height()?,
+        ))
+    })
+    .await
+    {
+        Ok(v) => v,
+        Err(e) => return EndpointAcc::finish_fail(EP, format!("local query failed: {e}")),
+    };
+
+    if prices.is_empty() {
+        if acc.total_mismatches > 0 {
+            return acc.finish(String::new());
+        }
+        return EndpointAcc::finish_skip(
+            EP,
+            format!(
+                "Remote /api/realized structural invariants valid ({} rows), but {PRICE_DISCLOSURE_SKIP_HINT}",
+                remote.len()
+            ),
+        );
+    }
+
+    if daily.is_empty() || remote.is_empty() {
+        if acc.total_mismatches > 0 {
+            return acc.finish(String::new());
+        }
+        return EndpointAcc::finish_skip(
+            EP,
+            format!("No local daily_stats cached for realized cap cross-check; {NO_CACHE_HINT}"),
+        );
+    }
+
+    let has_full_history = min_max.is_some_and(|(lo, _)| lo == 1)
+        || daily
+            .first()
+            .is_some_and(|d| d.date.as_str() <= FULL_HISTORY_GENESIS_CUTOFF_DATE);
+    let has_full_prices = prices
+        .keys()
+        .next()
+        .is_some_and(|d| d.as_str() <= FULL_HISTORY_GENESIS_CUTOFF_DATE);
+    if !has_full_history || !has_full_prices {
+        if acc.total_mismatches > 0 {
+            return acc.finish(String::new());
+        }
+        let first_date = daily.first().map(|d| d.date.as_str()).unwrap_or("unknown");
+        let first_price = prices.keys().next().map(String::as_str).unwrap_or("unknown");
+        return EndpointAcc::finish_skip(
+            EP,
+            format!(
+                "Remote /api/realized structural invariants valid, but genesis-cumulative valuation requires full history from genesis <= {FULL_HISTORY_GENESIS_CUTOFF_DATE} (local daily_stats starts {first_date}, daily_prices starts {first_price}); configure full historical prices (--price-source coinmetrics|coinbase|zecstats|csv)"
+            ),
+        );
+    }
+
+    let inputs: Vec<CostBasisInput> = daily.iter().map(CostBasisInput::from).collect();
+    let series = cost_basis_series(&inputs, &prices);
+    let local_report = build_realized_report(&series, &price_source);
+
+    let remote_max = remote.iter().map(|r| r.date.as_str()).max();
+    let local_max = daily.last().map(|d| d.date.as_str());
+    let local_map: HashMap<&str, &crate::valuation::RealizedPoint> = local_report
+        .days
+        .iter()
+        .map(|d| (d.date.as_str(), d))
+        .collect();
+
+    let price_rel_tol = if price_source == "zecstats" {
+        ZECSTATS_PRICE_REL_TOL
+    } else {
+        PRICE_CROSS_CHECK_REL_TOL
+    };
+
+    let mut compared = 0usize;
+    for r in &remote {
+        if !is_completed_overlap_date(&r.date, remote_max, local_max, block_incomplete_min, opts) {
+            continue;
+        }
+        let Some(l) = local_map.get(r.date.as_str()) else {
+            continue;
+        };
+
+        acc.checked_items += 1;
+        compared += 1;
+        let mut ok = true;
+        ok &= acc.check_abs_f64(&r.date, "supply", l.supply, r.supply, ZEC_EPS_RELAXED);
+        if l.realized_price > 0.0 || r.realized_price > 0.0 {
+            ok &= acc.check_rel_f64(
+                &r.date,
+                "realized_price",
+                l.realized_price,
+                r.realized_price,
+                price_rel_tol,
+            );
+        }
+        if l.mvrv > 0.0 || r.mvrv > 0.0 {
+            ok &= acc.check_rel_f64(&r.date, "mvrv", l.mvrv, r.mvrv, price_rel_tol);
+        }
+        if ok {
+            acc.matched_items += 1;
+        }
+    }
+
+    if compared == 0 && acc.total_mismatches == 0 {
+        return EndpointAcc::finish_skip(
+            EP,
+            format!(
+                "No overlapping completed realized-cap dates (price_source='{price_source}'); {NO_CACHE_HINT}"
+            ),
+        );
+    }
+
+    acc.finish(format!(
+        "Matched {compared} realized-cap day(s) (external ZEC/USD price source: '{price_source}', rel_tol={:.1}%)",
+        price_rel_tol * 100.0
+    ))
+}
+
+// ---------------------------------------------------------------------------
+// Endpoint 24: GET /api/valuation (Hybrid On-Chain + ZEC/USD Price)
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Deserialize)]
+struct RemoteValuationPoint {
+    date: String,
+    mvrv: f64,
+    #[serde(default)]
+    nupl: Option<f64>,
+    thermocap: f64,
+}
+
+#[derive(Debug, Deserialize)]
+struct RemoteValuation {
+    #[serde(default)]
+    days: Vec<RemoteValuationPoint>,
+}
+
+async fn verify_valuation(
+    client: &reqwest::Client,
+    base: &str,
+    store: &Store,
+    block_incomplete_min: Option<&str>,
+    opts: &VerifyOptions,
+) -> EndpointVerification {
+    const EP: &str = "/api/valuation";
+    let remote: RemoteValuation = match fetch_optional_json(client, base, EP).await {
+        OptionalFetch::Ok(v) => v,
+        OptionalFetch::NotFound => {
+            return EndpointAcc::finish_skip(EP, "Endpoint not exposed by target (HTTP 404)".into());
+        }
+        OptionalFetch::Err(e) => return EndpointAcc::finish_fail(EP, format!("fetch failed: {e}")),
+    };
+
+    let mut acc = EndpointAcc::new(EP, opts);
+
+    // Structural checks: days sorted ascending by date, thermocap non-negative
+    // and monotonically non-decreasing, nupl == 1 - 1/mvrv within 1e-6.
+    for pair in remote.days.windows(2) {
+        if pair[1].date <= pair[0].date {
+            acc.checked_items += 1;
+            acc.push_diff(
+                &pair[1].date,
+                "date_ascending",
+                format!("> {}", pair[0].date),
+                pair[1].date.clone(),
+                None,
+            );
+            break;
+        }
+    }
+    for (idx, r) in remote.days.iter().enumerate() {
+        if !r.thermocap.is_finite() || r.thermocap < 0.0 {
+            acc.checked_items += 1;
+            acc.push_diff(
+                &r.date,
+                "thermocap_non_negative",
+                ">= 0.0",
+                format!("{}", r.thermocap),
+                None,
+            );
+        }
+        if idx > 0 {
+            let prev = &remote.days[idx - 1];
+            if r.thermocap + 1e-6 < prev.thermocap {
+                acc.checked_items += 1;
+                acc.push_diff(
+                    &r.date,
+                    "thermocap_monotone",
+                    format!(">= {:.6}", prev.thermocap),
+                    format!("{:.6}", r.thermocap),
+                    Some(format!("{:+.6}", r.thermocap - prev.thermocap)),
+                );
+            }
+        }
+        if let Some(nupl_val) = r.nupl
+            && r.mvrv.is_finite()
+            && r.mvrv > 0.0
+        {
+            let expected_nupl = 1.0 - 1.0 / r.mvrv;
+            if !nupl_val.is_finite() || (nupl_val - expected_nupl).abs() > NUPL_STRUCTURAL_TOL {
+                acc.checked_items += 1;
+                acc.check_abs_f64(
+                    &r.date,
+                    "nupl == 1 - 1/mvrv",
+                    expected_nupl,
+                    nupl_val,
+                    NUPL_STRUCTURAL_TOL,
+                );
+            }
+        }
+    }
+
+    let ((prices, price_source), daily, min_max) = match db(store, |s| {
+        Ok((
+            s.get_daily_price_map()?,
+            s.get_daily_stats(None, None)?,
+            s.min_max_block_height()?,
+        ))
+    })
+    .await
+    {
+        Ok(v) => v,
+        Err(e) => return EndpointAcc::finish_fail(EP, format!("local query failed: {e}")),
+    };
+
+    if prices.is_empty() {
+        if acc.total_mismatches > 0 {
+            return acc.finish(String::new());
+        }
+        return EndpointAcc::finish_skip(
+            EP,
+            format!(
+                "Remote /api/valuation structural invariants valid ({} days), but {PRICE_DISCLOSURE_SKIP_HINT}",
+                remote.days.len()
+            ),
+        );
+    }
+
+    if daily.is_empty() || remote.days.is_empty() {
+        if acc.total_mismatches > 0 {
+            return acc.finish(String::new());
+        }
+        return EndpointAcc::finish_skip(
+            EP,
+            format!("No local daily_stats cached for valuation cross-check; {NO_CACHE_HINT}"),
+        );
+    }
+
+    let has_full_history = min_max.is_some_and(|(lo, _)| lo == 1)
+        || daily
+            .first()
+            .is_some_and(|d| d.date.as_str() <= FULL_HISTORY_GENESIS_CUTOFF_DATE);
+    let has_full_prices = prices
+        .keys()
+        .next()
+        .is_some_and(|d| d.as_str() <= FULL_HISTORY_GENESIS_CUTOFF_DATE);
+    if !has_full_history || !has_full_prices {
+        if acc.total_mismatches > 0 {
+            return acc.finish(String::new());
+        }
+        let first_date = daily.first().map(|d| d.date.as_str()).unwrap_or("unknown");
+        let first_price = prices.keys().next().map(String::as_str).unwrap_or("unknown");
+        return EndpointAcc::finish_skip(
+            EP,
+            format!(
+                "Remote /api/valuation structural invariants valid, but genesis-cumulative valuation requires full history from genesis <= {FULL_HISTORY_GENESIS_CUTOFF_DATE} (local daily_stats starts {first_date}, daily_prices starts {first_price}); configure full historical prices (--price-source coinmetrics|coinbase|zecstats|csv)"
+            ),
+        );
+    }
+
+    let inputs: Vec<CostBasisInput> = daily.iter().map(CostBasisInput::from).collect();
+    let series = cost_basis_series(&inputs, &prices);
+    let local_report = build_valuation_report(&series, &price_source);
+
+    // `/api/valuation` and `build_valuation_report` already drop the trailing
+    // in-progress edge day, so gate against raw `daily_stats`'s last date.
+    let local_max = daily.last().map(|d| d.date.as_str());
+    let local_map: HashMap<&str, &crate::valuation::ValuationPoint> = local_report
+        .days
+        .iter()
+        .map(|d| (d.date.as_str(), d))
+        .collect();
+
+    let price_rel_tol = if price_source == "zecstats" {
+        ZECSTATS_PRICE_REL_TOL
+    } else {
+        PRICE_CROSS_CHECK_REL_TOL
+    };
+    let nupl_abs_tol = if price_source == "zecstats" {
+        ZECSTATS_PRICE_REL_TOL
+    } else {
+        0.05
+    };
+
+    let mut compared = 0usize;
+    for r in &remote.days {
+        if !is_completed_overlap_date(&r.date, None, local_max, block_incomplete_min, opts) {
+            continue;
+        }
+        let Some(l) = local_map.get(r.date.as_str()) else {
+            continue;
+        };
+
+        acc.checked_items += 1;
+        compared += 1;
+        let mut ok = true;
+        if l.mvrv > 0.0 || r.mvrv > 0.0 {
+            ok &= acc.check_rel_f64(&r.date, "mvrv", l.mvrv, r.mvrv, price_rel_tol);
+        }
+        if l.thermocap > 0.0 || r.thermocap > 0.0 {
+            ok &= acc.check_rel_f64(&r.date, "thermocap", l.thermocap, r.thermocap, price_rel_tol);
+        }
+        if let (Some(ln), Some(rn)) = (l.nupl, r.nupl) {
+            ok &= acc.check_abs_f64(&r.date, "nupl", ln, rn, nupl_abs_tol);
+        }
+        if ok {
+            acc.matched_items += 1;
+        }
+    }
+
+    if compared == 0 && acc.total_mismatches == 0 {
+        return EndpointAcc::finish_skip(
+            EP,
+            format!(
+                "No overlapping completed valuation dates (price_source='{price_source}'); {NO_CACHE_HINT}"
+            ),
+        );
+    }
+
+    acc.finish(format!(
+        "Matched {compared} valuation day(s) (external ZEC/USD price source: '{price_source}', rel_tol={:.1}%)",
+        price_rel_tol * 100.0
+    ))
+}
+
+// ---------------------------------------------------------------------------
+// Endpoint 25: GET /api/pnl (Hybrid On-Chain + ZEC/USD Price)
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Deserialize)]
+struct RemotePnlHistogramBin {
+    cost: f64,
+    zec: f64,
+}
+
+#[derive(Debug, Deserialize)]
+struct RemoteTransparentPnl {
+    #[serde(default)]
+    error: Option<String>,
+    #[serde(default)]
+    price_now: f64,
+    #[serde(default)]
+    transparent_zec: f64,
+    #[serde(default)]
+    utxo_count: i64,
+    #[serde(default)]
+    pct_value_in_profit: f64,
+    #[serde(default)]
+    pct_count_in_profit: f64,
+    #[serde(default)]
+    realized_price: f64,
+    #[serde(default)]
+    mvrv: f64,
+    #[serde(default)]
+    histogram: Vec<RemotePnlHistogramBin>,
+}
+
+fn check_pnl_histogram(acc: &mut EndpointAcc, scope: &str, bins: &[RemotePnlHistogramBin]) -> bool {
+    let mut ok = true;
+    for (idx, b) in bins.iter().enumerate() {
+        if !b.cost.is_finite() || b.cost <= 0.0 || !b.zec.is_finite() || b.zec < 0.0 {
+            ok = false;
+            acc.push_diff(
+                format!("{scope}.histogram[{idx}]"),
+                "bin_bounds",
+                "cost > 0.0 && zec >= 0.0",
+                format!("cost={}, zec={}", b.cost, b.zec),
+                None,
+            );
+        }
+    }
+    for pair in bins.windows(2) {
+        if pair[1].cost < pair[0].cost {
+            ok = false;
+            acc.push_diff(
+                format!("{scope}.histogram"),
+                "ascending_cost",
+                format!(">= {:.6}", pair[0].cost),
+                format!("{:.6}", pair[1].cost),
+                None,
+            );
+            break;
+        }
+    }
+    ok
+}
+
+async fn verify_transparent_pnl(
+    client: &reqwest::Client,
+    base: &str,
+    store: &Store,
+    node_tip_height: u64,
+    opts: &VerifyOptions,
+) -> EndpointVerification {
+    const EP: &str = "/api/pnl";
+    let remote: RemoteTransparentPnl = match fetch_optional_json(client, base, EP).await {
+        OptionalFetch::Ok(v) => v,
+        OptionalFetch::NotFound => {
+            return EndpointAcc::finish_skip(EP, "Endpoint not exposed by target (HTTP 404)".into());
+        }
+        OptionalFetch::Err(e) => return EndpointAcc::finish_fail(EP, format!("fetch failed: {e}")),
+    };
+
+    if let Some(err) = &remote.error {
+        return EndpointAcc::finish_skip(EP, format!("Remote /api/pnl reported: {err}"));
+    }
+
+    let mut acc = EndpointAcc::new(EP, opts);
+
+    // Structural checks: 0 <= pct_value_in_profit <= 100, realized_price >= 0,
+    // mvrv >= 0, histogram sorted ascending by cost.
+    let mut struct_ok = true;
+    if !remote.pct_value_in_profit.is_finite()
+        || !(0.0..=100.0).contains(&remote.pct_value_in_profit)
+    {
+        struct_ok = false;
+        acc.push_diff(
+            "pnl",
+            "pct_value_in_profit",
+            "0.0..=100.0",
+            format!("{}", remote.pct_value_in_profit),
+            None,
+        );
+    }
+    if !remote.pct_count_in_profit.is_finite()
+        || !(0.0..=100.0).contains(&remote.pct_count_in_profit)
+    {
+        struct_ok = false;
+        acc.push_diff(
+            "pnl",
+            "pct_count_in_profit",
+            "0.0..=100.0",
+            format!("{}", remote.pct_count_in_profit),
+            None,
+        );
+    }
+    if !remote.realized_price.is_finite() || remote.realized_price < 0.0 {
+        struct_ok = false;
+        acc.push_diff(
+            "pnl",
+            "realized_price",
+            ">= 0.0",
+            format!("{}", remote.realized_price),
+            None,
+        );
+    }
+    if !remote.mvrv.is_finite() || remote.mvrv < 0.0 {
+        struct_ok = false;
+        acc.push_diff("pnl", "mvrv", ">= 0.0", format!("{}", remote.mvrv), None);
+    }
+    if !remote.transparent_zec.is_finite() || remote.transparent_zec < 0.0 || remote.utxo_count < 0
+    {
+        struct_ok = false;
+        acc.push_diff(
+            "pnl",
+            "supply_bounds",
+            "transparent_zec >= 0.0 && utxo_count >= 0",
+            format!(
+                "transparent_zec={}, utxo_count={}",
+                remote.transparent_zec, remote.utxo_count
+            ),
+            None,
+        );
+    }
+    struct_ok &= check_pnl_histogram(&mut acc, "pnl", &remote.histogram);
+    if !struct_ok {
+        acc.checked_items += 1;
+    }
+
+    let ((prices, price_source), has_daily, cohorts, utxo_cursor) = match db(store, |s| {
+        Ok((
+            s.get_daily_price_map()?,
+            !s.get_daily_stats(None, None)?.is_empty(),
+            s.get_utxo_pnl_cohorts()?,
+            s.get_cursor(CURSOR_UTXO)?,
+        ))
+    })
+    .await
+    {
+        Ok(v) => v,
+        Err(e) => return EndpointAcc::finish_fail(EP, format!("local query failed: {e}")),
+    };
+
+    if prices.is_empty() {
+        if acc.total_mismatches > 0 {
+            return acc.finish(String::new());
+        }
+        return EndpointAcc::finish_skip(
+            EP,
+            format!(
+                "Remote /api/pnl structural invariants valid, but {PRICE_DISCLOSURE_SKIP_HINT}"
+            ),
+        );
+    }
+
+    if !has_daily {
+        if acc.total_mismatches > 0 {
+            return acc.finish(String::new());
+        }
+        return EndpointAcc::finish_skip(
+            EP,
+            format!(
+                "Remote /api/pnl structural invariants valid, but no local daily_stats cached; {NO_CACHE_HINT}"
+            ),
+        );
+    }
+
+    let near_tip = utxo_cursor.is_some_and(|uh| {
+        node_tip_height.saturating_sub(uh.max(0) as u64) <= LARGEST_WALLETS_TIP_LAG_BLOCKS
+    });
+    let has_full_prices = prices
+        .keys()
+        .next()
+        .is_some_and(|d| d.as_str() <= FULL_HISTORY_GENESIS_CUTOFF_DATE);
+    let earliest_cohort_date = cohorts.iter().map(|c| c.date.as_str()).min();
+    let prices_cover_cohorts = has_full_prices
+        || match (prices.keys().next(), earliest_cohort_date) {
+            (Some(first_p), Some(first_c)) => first_p.as_str() <= first_c,
+            _ => false,
+        };
+
+    if !near_tip || cohorts.is_empty() || !prices_cover_cohorts {
+        if acc.total_mismatches > 0 {
+            return acc.finish(String::new());
+        }
+        let reason = if !near_tip {
+            match utxo_cursor {
+                Some(uh) => format!(
+                    "local utxo_cursor ({uh}) lags tip ({node_tip_height}) by > {LARGEST_WALLETS_TIP_LAG_BLOCKS} blocks"
+                ),
+                None => "local utxo_cursor is not set (run 'zecstats_core sync --utxo --derived')".into(),
+            }
+        } else if cohorts.is_empty() {
+            "no local utxo_pnl_cohorts cached (run 'zecstats_core sync --utxo --derived')".into()
+        } else {
+            let first_p = prices.keys().next().map(String::as_str).unwrap_or("none");
+            let first_c = earliest_cohort_date.unwrap_or("none");
+            format!(
+                "local daily_prices starts at {first_p}, after earliest UTXO cohort date {first_c}; configure full historical prices (--price-source coinmetrics|coinbase|zecstats|csv)"
+            )
+        };
+        return EndpointAcc::finish_skip(
+            EP,
+            format!("Remote /api/pnl structural invariants valid, but {reason}"),
+        );
+    }
+
+    if !remote.price_now.is_finite() || remote.price_now <= 0.0 {
+        if acc.total_mismatches > 0 {
+            return acc.finish(String::new());
+        }
+        return EndpointAcc::finish_skip(
+            EP,
+            "Remote /api/pnl structural invariants valid, but remote price_now is missing/non-positive"
+                .into(),
+        );
+    }
+
+    let Some(local_pnl) =
+        build_transparent_pnl(&cohorts, &prices, remote.price_now, &price_source)
+    else {
+        if acc.total_mismatches > 0 {
+            return acc.finish(String::new());
+        }
+        return EndpointAcc::finish_skip(
+            EP,
+            "Remote /api/pnl structural invariants valid, but no priced local UTXO P&L cohorts available"
+                .into(),
+        );
+    };
+
+    if struct_ok {
+        acc.checked_items += 1;
+        acc.matched_items += 1;
+    }
+
+    let price_rel_tol = if price_source == "zecstats" {
+        ZECSTATS_PRICE_REL_TOL
+    } else {
+        PRICE_CROSS_CHECK_REL_TOL
+    };
+    acc.checked_items += 1;
+    let mut ok = true;
+    ok &= acc.check_rel_f64(
+        "pnl",
+        "transparent_zec",
+        local_pnl.transparent_zec,
+        remote.transparent_zec,
+        LARGEST_WALLETS_REL_TOL,
+    );
+    ok &= acc.check_rel_f64(
+        "pnl",
+        "realized_price",
+        local_pnl.realized_price,
+        remote.realized_price,
+        price_rel_tol,
+    );
+    if ok {
+        acc.matched_items += 1;
+    }
+
+    acc.finish(format!(
+        "Verified transparent UTXO P&L (structural invariants + local UTXO P&L cohorts; external ZEC/USD price source: '{price_source}')"
+    ))
+}
+
+// ---------------------------------------------------------------------------
+// Endpoint 26: GET /api/pool-pnl (Hybrid On-Chain + ZEC/USD Price)
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Deserialize)]
+struct RemotePoolPnlEntry {
+    pool: String,
+    #[serde(default)]
+    zec: f64,
+    #[serde(default)]
+    pct_in_profit: f64,
+    #[serde(default)]
+    realized_price: f64,
+    #[serde(default)]
+    mvrv: f64,
+    #[serde(default)]
+    histogram: Vec<RemotePnlHistogramBin>,
+}
+
+#[derive(Debug, Deserialize)]
+struct RemotePoolPnl {
+    #[serde(default)]
+    error: Option<String>,
+    #[serde(default)]
+    price_now: f64,
+    #[serde(default)]
+    pools: Vec<RemotePoolPnlEntry>,
+}
+
+async fn verify_pool_pnl(
+    client: &reqwest::Client,
+    base: &str,
+    store: &Store,
+    node_tip_height: u64,
+    opts: &VerifyOptions,
+) -> EndpointVerification {
+    const EP: &str = "/api/pool-pnl";
+    const REQUIRED_POOLS: [&str; 5] = ["Transparent", "Sprout", "Sapling", "Orchard", "Ironwood"];
+
+    let remote: RemotePoolPnl = match fetch_optional_json(client, base, EP).await {
+        OptionalFetch::Ok(v) => v,
+        OptionalFetch::NotFound => {
+            return EndpointAcc::finish_skip(EP, "Endpoint not exposed by target (HTTP 404)".into());
+        }
+        OptionalFetch::Err(e) => return EndpointAcc::finish_fail(EP, format!("fetch failed: {e}")),
+    };
+
+    if let Some(err) = &remote.error {
+        return EndpointAcc::finish_skip(EP, format!("Remote /api/pool-pnl reported: {err}"));
+    }
+
+    let mut acc = EndpointAcc::new(EP, opts);
+
+    // Structural checks: all 5 pools present, valid profit %, non-negative
+    // realized_price & mvrv, histogram bins sorted ascending by cost.
+    let present: BTreeSet<&str> = remote.pools.iter().map(|p| p.pool.as_str()).collect();
+    for required in REQUIRED_POOLS {
+        if !present.contains(required) {
+            acc.checked_items += 1;
+            acc.push_diff(
+                "pools",
+                required,
+                "present",
+                "missing",
+                None,
+            );
+        }
+    }
+
+    let mut valid_pools = 0usize;
+    for p in &remote.pools {
+        let mut ok = true;
+        if !p.pct_in_profit.is_finite() || !(0.0..=100.0).contains(&p.pct_in_profit) {
+            ok = false;
+            acc.push_diff(
+                &p.pool,
+                "pct_in_profit",
+                "0.0..=100.0",
+                format!("{}", p.pct_in_profit),
+                None,
+            );
+        }
+        if !p.realized_price.is_finite() || p.realized_price < 0.0 {
+            ok = false;
+            acc.push_diff(
+                &p.pool,
+                "realized_price",
+                ">= 0.0",
+                format!("{}", p.realized_price),
+                None,
+            );
+        }
+        if !p.mvrv.is_finite() || p.mvrv < 0.0 {
+            ok = false;
+            acc.push_diff(&p.pool, "mvrv", ">= 0.0", format!("{}", p.mvrv), None);
+        }
+        if !p.zec.is_finite() || p.zec < 0.0 {
+            ok = false;
+            acc.push_diff(&p.pool, "zec", ">= 0.0", format!("{}", p.zec), None);
+        }
+        ok &= check_pnl_histogram(&mut acc, &p.pool, &p.histogram);
+        if ok {
+            valid_pools += 1;
+        } else {
+            acc.checked_items += 1;
+        }
+    }
+
+    let ((prices, price_source), daily, min_max, cohorts, utxo_cursor) = match db(store, |s| {
+        Ok((
+            s.get_daily_price_map()?,
+            s.get_daily_stats(None, None)?,
+            s.min_max_block_height()?,
+            s.get_utxo_pnl_cohorts()?,
+            s.get_cursor(CURSOR_UTXO)?,
+        ))
+    })
+    .await
+    {
+        Ok(v) => v,
+        Err(e) => return EndpointAcc::finish_fail(EP, format!("local query failed: {e}")),
+    };
+
+    if prices.is_empty() {
+        if acc.total_mismatches > 0 {
+            return acc.finish(String::new());
+        }
+        return EndpointAcc::finish_skip(
+            EP,
+            format!(
+                "Remote /api/pool-pnl structural invariants valid ({valid_pools} pools), but {PRICE_DISCLOSURE_SKIP_HINT}"
+            ),
+        );
+    }
+
+    if daily.is_empty() {
+        if acc.total_mismatches > 0 {
+            return acc.finish(String::new());
+        }
+        return EndpointAcc::finish_skip(
+            EP,
+            format!(
+                "Remote /api/pool-pnl structural invariants valid ({valid_pools} pools), but no local daily_stats cached; {NO_CACHE_HINT}"
+            ),
+        );
+    }
+
+    let has_full_history = min_max.is_some_and(|(lo, _)| lo == 1)
+        || daily
+            .first()
+            .is_some_and(|d| d.date.as_str() <= FULL_HISTORY_GENESIS_CUTOFF_DATE);
+    let has_full_prices = prices
+        .keys()
+        .next()
+        .is_some_and(|d| d.as_str() <= FULL_HISTORY_GENESIS_CUTOFF_DATE);
+
+    if !has_full_history || !has_full_prices || !remote.price_now.is_finite() || remote.price_now <= 0.0
+    {
+        if acc.total_mismatches > 0 {
+            return acc.finish(String::new());
+        }
+        let first_daily = daily.first().map(|d| d.date.as_str()).unwrap_or("unknown");
+        let first_price = prices.keys().next().map(String::as_str).unwrap_or("unknown");
+        return EndpointAcc::finish_skip(
+            EP,
+            format!(
+                "Remote /api/pool-pnl structural invariants valid ({valid_pools} pools), but numeric cross-check requires full history from genesis <= {FULL_HISTORY_GENESIS_CUTOFF_DATE} (local daily_stats starts {first_daily}, daily_prices starts {first_price}) and positive remote price_now; configure full historical prices (--price-source coinmetrics|coinbase|zecstats|csv)"
+            ),
+        );
+    }
+
+    let Some(local_report) =
+        build_pool_pnl(&daily, &cohorts, &prices, remote.price_now, &price_source)
+    else {
+        if acc.total_mismatches > 0 {
+            return acc.finish(String::new());
+        }
+        return EndpointAcc::finish_skip(
+            EP,
+            format!(
+                "Remote /api/pool-pnl structural invariants valid ({valid_pools} pools), but local pool P&L could not be computed"
+            ),
+        );
+    };
+
+    let local_map: HashMap<&str, &crate::valuation::PoolPnlEntry> = local_report
+        .pools
+        .iter()
+        .map(|p| (p.pool.as_str(), p))
+        .collect();
+    let remote_map: HashMap<&str, &RemotePoolPnlEntry> = remote
+        .pools
+        .iter()
+        .map(|p| (p.pool.as_str(), p))
+        .collect();
+
+    let near_tip = utxo_cursor.is_some_and(|uh| {
+        node_tip_height.saturating_sub(uh.max(0) as u64) <= LARGEST_WALLETS_TIP_LAG_BLOCKS
+    });
+    let price_rel_tol = if price_source == "zecstats" {
+        ZECSTATS_PRICE_REL_TOL
+    } else {
+        PRICE_CROSS_CHECK_REL_TOL
+    };
+
+    let mut cross_checked_pools = Vec::with_capacity(5);
+    if near_tip && !cohorts.is_empty() {
+        cross_checked_pools.push("Transparent");
+    }
+    cross_checked_pools.extend_from_slice(&["Sprout", "Sapling", "Orchard", "Ironwood"]);
+
+    let mut verified_pools = 0usize;
+    for pool_name in &cross_checked_pools {
+        let (Some(&l), Some(&r)) = (local_map.get(pool_name), remote_map.get(pool_name)) else {
+            continue;
+        };
+        acc.checked_items += 1;
+        let mut ok = true;
+        if l.zec > 0.0 || r.zec > 0.0 {
+            ok &= acc.check_rel_f64(pool_name, "zec", l.zec, r.zec, price_rel_tol);
+        }
+        if l.realized_price > 0.0 || r.realized_price > 0.0 {
+            ok &= acc.check_rel_f64(
+                pool_name,
+                "realized_price",
+                l.realized_price,
+                r.realized_price,
+                price_rel_tol,
+            );
+        }
+        if ok {
+            acc.matched_items += 1;
+            verified_pools += 1;
+        }
+    }
+
+    acc.finish(format!(
+        "Cross-checked {verified_pools} pool P&L distribution(s) ({}; external ZEC/USD price source: '{price_source}', rel_tol={:.1}%)",
+        cross_checked_pools.join(", "),
+        price_rel_tol * 100.0
+    ))
+}
+
+// ---------------------------------------------------------------------------
 // Unit Tests
 // ---------------------------------------------------------------------------
 
@@ -5707,10 +8325,25 @@ mod tests {
             report.endpoints
         );
         assert_eq!(report.failed_endpoints, 0);
-        // 13 endpoints pass; /api/ironwood-sources and /api/ironwood-tx-sizes skip
-        // cleanly because this synthetic post-NU7 fixture starts after IRONWOOD_HEIGHT.
+        // 13 core endpoints pass; 2 Ironwood cumulative endpoints skip because
+        // this synthetic post-NU7 fixture starts after IRONWOOD_HEIGHT; and the
+        // 11 optional extended endpoints skip cleanly on HTTP 404 against the
+        // minimal 15-endpoint mock server.
         assert_eq!(report.passed_endpoints, 13);
-        assert_eq!(report.skipped_endpoints, 2);
+        assert_eq!(report.skipped_endpoints, 13);
+        let extended_404 = [
+            "/api/utxo-survival?latest=1",
+            "/api/utxo-depth",
+            "/api/tx-values?class=transparent",
+            "/api/activity?window=daily",
+            "/api/largest-wallets",
+            "/api/inflation",
+            "/privacy-suggestions.json",
+            "/api/realized",
+            "/api/valuation",
+            "/api/pnl",
+            "/api/pool-pnl",
+        ];
         for ep in &report.endpoints {
             assert!(ep.mismatches.is_empty(), "{}: {:?}", ep.endpoint, ep.mismatches);
             if matches!(
@@ -5718,6 +8351,14 @@ mod tests {
                 "/api/ironwood-sources" | "/api/ironwood-tx-sizes"
             ) {
                 assert_eq!(ep.status, CheckStatus::Skip);
+            } else if extended_404.contains(&ep.endpoint.as_str()) {
+                assert_eq!(ep.status, CheckStatus::Skip, "{}: {}", ep.endpoint, ep.note);
+                assert!(
+                    ep.note.contains("HTTP 404"),
+                    "expected 404 skip note for {}: {}",
+                    ep.endpoint,
+                    ep.note
+                );
             } else {
                 assert_eq!(ep.status, CheckStatus::Pass, "{}: {}", ep.endpoint, ep.note);
             }
@@ -6105,5 +8746,1235 @@ mod tests {
         assert_eq!(daily.status, CheckStatus::Pass, "{daily:?}");
         assert_eq!(daily.checked_items, 1); // Only 2026-12-02!
         assert_eq!(daily.matched_items, 1);
+    }
+
+    // -----------------------------------------------------------------------
+    // 3. Extended Pure-Node & Hybrid ZEC/USD Endpoint Verification Tests
+    // -----------------------------------------------------------------------
+
+    #[derive(Clone, Default)]
+    struct ExtendedTamper {
+        survival_exceeds_orig: bool,
+        survival_lie_orig: bool,
+        depth_negative: bool,
+        depth_lie_hist: bool,
+        tx_values_non_monotone: bool,
+        tx_values_lie_p50: bool,
+        activity_negative_long_term: bool,
+        activity_lie_exchanges: bool,
+        wallets_unsorted: bool,
+        wallets_bad_top20: bool,
+        inflation_bad_isi: bool,
+        inflation_lie_min_bal: bool,
+        privacy_bad_rank: bool,
+        privacy_computing: bool,
+        realized_bad_mcap: bool,
+        realized_lie_rp: Option<f64>,
+        valuation_decreasing_thermocap: bool,
+        valuation_bad_nupl: bool,
+        valuation_lie_mvrv: Option<f64>,
+        pnl_bad_pct: bool,
+        pnl_lie_rp: Option<f64>,
+        pool_pnl_missing_ironwood: bool,
+        pool_pnl_bad_pct: bool,
+        pool_pnl_lie_rp: Option<f64>,
+    }
+
+    #[derive(Clone)]
+    struct ExtendedMockState {
+        core: MockServerState,
+        ext: ExtendedTamper,
+        price_source: String,
+    }
+
+    async fn spawn_extended_mock_zecstats(state: ExtendedMockState) -> String {
+        let core_state = Arc::new(state.core.clone());
+        let ext_state = Arc::new(state);
+        let core_router = Router::new()
+            .route("/api/latest-block", get(mock_latest_block))
+            .route("/api/pool-balances", get(mock_pool_balances))
+            .route("/api/nsm", get(mock_nsm))
+            .route("/api/founders-reward", get(mock_founders_reward))
+            .route("/api/daily-stats", get(mock_daily_stats))
+            .route("/api/tx-by-pool.csv", get(mock_tx_by_pool_csv))
+            .route("/api/dev-fund", get(mock_dev_fund))
+            .route("/api/ironwood-sources", get(mock_ironwood_sources))
+            .route("/api/ironwood-daily", get(mock_ironwood_daily))
+            .route("/api/ironwood-tx-sizes", get(mock_ironwood_tx_sizes))
+            .route("/api/pool-transfers", get(mock_pool_transfers))
+            .route("/api/fee-stats", get(mock_fee_stats))
+            .route("/api/new-addresses", get(mock_new_addresses))
+            .route("/api/shield-hops", get(mock_shield_hops))
+            .route("/api/utxo-cohorts", get(mock_utxo_cohorts))
+            .with_state(core_state);
+
+        let ext_router = Router::new()
+            .route("/api/utxo-survival", get(mock_utxo_survival))
+            .route("/api/utxo-depth", get(mock_utxo_depth))
+            .route("/api/tx-values", get(mock_tx_values))
+            .route("/api/activity", get(mock_activity))
+            .route("/api/largest-wallets", get(mock_largest_wallets))
+            .route("/api/inflation", get(mock_inflation))
+            .route("/privacy-suggestions.json", get(mock_privacy_suggestions))
+            .route("/api/realized", get(mock_realized))
+            .route("/api/valuation", get(mock_valuation))
+            .route("/api/pnl", get(mock_pnl))
+            .route("/api/pool-pnl", get(mock_pool_pnl))
+            .with_state(ext_state);
+
+        let app = core_router.merge(ext_router);
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+        format!("http://{addr}")
+    }
+
+    async fn mock_utxo_survival(State(st): State<Arc<ExtendedMockState>>) -> Json<Value> {
+        let rows = st.core.store.get_utxo_survival(true).unwrap();
+        let out: Vec<Value> = rows
+            .iter()
+            .enumerate()
+            .map(|(idx, r)| {
+                let mut orig = r.original_zat;
+                let mut surv = r.surviving_zat;
+                if idx == 0 && st.ext.survival_exceeds_orig {
+                    surv = orig + 100;
+                }
+                if idx == 0 && st.ext.survival_lie_orig {
+                    orig += 999_999;
+                }
+                json!({
+                    "snapshot_week": r.snapshot_week,
+                    "creation_week": r.creation_week,
+                    "original_zat": orig,
+                    "surviving_zat": surv,
+                })
+            })
+            .collect();
+        Json(json!(out))
+    }
+
+    async fn mock_utxo_depth(State(st): State<Arc<ExtendedMockState>>) -> Json<Value> {
+        let rows = st.core.store.get_utxo_depth(None, None).unwrap();
+        let out: Vec<Value> = rows
+            .iter()
+            .enumerate()
+            .map(|(idx, r)| {
+                let mut total = r.total_zat;
+                if idx == 0 && st.ext.depth_negative {
+                    total = -50;
+                }
+                if idx == 0 && st.ext.depth_lie_hist {
+                    // +2.5% on 200 ZEC (> 1.0% intra-day bucket tolerance)
+                    total += 5 * ZAT;
+                }
+                json!({
+                    "date": r.date,
+                    "depth_bucket": r.depth_bucket,
+                    "total_zat": total,
+                    "utxo_count": r.utxo_count,
+                })
+            })
+            .collect();
+        Json(json!(out))
+    }
+
+    async fn mock_tx_values(State(st): State<Arc<ExtendedMockState>>) -> Json<Value> {
+        let rows = st
+            .core
+            .store
+            .get_tx_value_daily(Some("transparent"), None, None)
+            .unwrap();
+        let days: Vec<Value> = rows
+            .iter()
+            .enumerate()
+            .map(|(idx, r)| {
+                let mut p50 = r.p50_zat;
+                let mut p25 = r.p25_zat;
+                if idx == 0 && st.ext.tx_values_non_monotone {
+                    p25 = r.p90_zat + 10_000;
+                }
+                if idx == 0 && st.ext.tx_values_lie_p50 {
+                    p50 += 123_456;
+                }
+                json!({
+                    "date": r.date,
+                    "count": r.tx_count,
+                    "total_zat": r.total_zat,
+                    "mean_zat": r.total_zat / r.tx_count.max(1),
+                    "min_zat": r.min_zat,
+                    "p10_zat": r.p10_zat,
+                    "p25_zat": p25,
+                    "p50_zat": p50,
+                    "p75_zat": r.p75_zat,
+                    "p90_zat": r.p90_zat,
+                    "p95_zat": r.p95_zat,
+                    "p99_zat": r.p99_zat,
+                    "p999_zat": r.p999_zat,
+                    "max_zat": r.max_zat,
+                    "top_value_zat": r.top_value_zat,
+                    "top_value_count": r.top_value_count,
+                    "price": 50.0,
+                })
+            })
+            .collect();
+        Json(json!({ "class": "transparent", "days": days }))
+    }
+
+    async fn mock_activity(State(st): State<Arc<ExtendedMockState>>) -> Json<Value> {
+        let rep = st.core.store.load_activity_report("daily").unwrap();
+        let mut long_term = rep.storage.long_term_zat;
+        if st.ext.activity_negative_long_term {
+            long_term = -1;
+        }
+        let series: Vec<Value> = rep
+            .daily_series
+            .iter()
+            .enumerate()
+            .map(|(idx, p)| {
+                let mut exch = p.exchanges_zat;
+                if idx == 0 && st.ext.activity_lie_exchanges {
+                    exch += 777_777;
+                }
+                json!({
+                    "date": p.date,
+                    "exchanges_zat": exch,
+                    "shielded_savings_zat": p.shielded_savings_zat,
+                    "transient_transparent_zat": p.transient_transparent_zat,
+                })
+            })
+            .collect();
+        Json(json!({
+            "as_of": rep.as_of,
+            "window": "daily",
+            "buckets": rep.buckets,
+            "daily_series": series,
+            "storage": {
+                "date": rep.storage.date,
+                "buckets": rep.storage.buckets,
+                "long_term_zat": long_term,
+            },
+            "direction": rep.direction,
+        }))
+    }
+
+    async fn mock_largest_wallets(State(st): State<Arc<ExtendedMockState>>) -> Json<Value> {
+        let rep = st.core.store.load_largest_wallets(50).unwrap();
+        let mut wallets = rep.wallets.clone();
+        if st.ext.wallets_unsorted && wallets.len() >= 2 {
+            wallets.swap(0, 1);
+        }
+        let mut top20_zat: i64 = wallets.iter().take(20).map(|w| w.balance_zat).sum();
+        if st.ext.wallets_bad_top20 {
+            top20_zat += 5_000_000_000;
+        }
+        let (pools, _) = PoolBalances::from_rpc_pools(
+            &st.core.tip_block.value_pools,
+            st.core.tip_block.chain_supply.as_ref(),
+        );
+        let current_transparent_zat = pools.transparent_zat.max(top20_zat + ZAT);
+        let wallets_json: Vec<Value> = wallets
+            .iter()
+            .map(|w| {
+                // Intentionally emit external labels that MUST be ignored by verify_remote!
+                json!({
+                    "address": w.address,
+                    "script_type": w.script_type,
+                    "balance_zat": w.balance_zat,
+                    "utxo_count": w.utxo_count,
+                    "label": "External Exchange Label",
+                    "category": "exchange",
+                    "confidence": "speculative",
+                    "source": "external-directory",
+                })
+            })
+            .collect();
+        Json(json!({
+            "updated_at": rep.updated_at,
+            "current_transparent_zat": current_transparent_zat,
+            "top20_zat": top20_zat,
+            "wallets": wallets_json,
+        }))
+    }
+
+    async fn mock_inflation(State(st): State<Arc<ExtendedMockState>>) -> Json<Value> {
+        let mut rep = st.core.store.load_orchard_forensics().unwrap();
+        if st.ext.inflation_bad_isi {
+            rep.index.isi = 142.0;
+        }
+        if st.ext.inflation_lie_min_bal {
+            rep.turnstile.min_balance_zec += 50.0;
+        }
+        Json(serde_json::to_value(rep).unwrap())
+    }
+
+    async fn mock_privacy_suggestions(State(st): State<Arc<ExtendedMockState>>) -> Json<Value> {
+        if st.ext.privacy_computing {
+            return Json(json!({ "status": "computing" }));
+        }
+        let rep = st.core.store.load_privacy_suggestions(100).unwrap();
+        let mut buckets: Vec<Value> = rep
+            .buckets
+            .iter()
+            .enumerate()
+            .map(|(idx, b)| {
+                let shield: Vec<Value> = b
+                    .shield
+                    .iter()
+                    .enumerate()
+                    .map(|(i, item)| {
+                        let rank = if idx == 0 && i == 1 && st.ext.privacy_bad_rank {
+                            5
+                        } else {
+                            item.rank
+                        };
+                        json!({
+                            "amount": item.amount,
+                            "count": item.count,
+                            "share_pct": item.share_pct,
+                            "rank": rank,
+                            "best_in_range": item.best_in_range,
+                        })
+                    })
+                    .collect();
+                let deshield: Vec<Value> = b
+                    .deshield
+                    .iter()
+                    .map(|item| {
+                        json!({
+                            "amount": item.amount,
+                            "count": item.count,
+                            "share_pct": item.share_pct,
+                            "rank": item.rank,
+                            "best_in_range": item.best_in_range,
+                        })
+                    })
+                    .collect();
+                json!({
+                    "range": b.label,
+                    "shield": shield,
+                    "deshield": deshield,
+                })
+            })
+            .collect();
+        if st.ext.privacy_bad_rank {
+            buckets.truncate(4);
+        }
+        Json(json!({
+            "totals": {
+                "shield_txs": rep.shield_total,
+                "deshield_txs": rep.deshield_total,
+            },
+            "buckets": buckets
+        }))
+    }
+
+    async fn mock_realized(State(st): State<Arc<ExtendedMockState>>) -> Json<Value> {
+        let daily = st.core.store.get_daily_stats(None, None).unwrap();
+        let (mut prices, _) = st.core.store.get_daily_price_map().unwrap();
+        if prices.is_empty() {
+            for d in &daily {
+                prices.insert(d.date.clone(), 50.0);
+            }
+        }
+        let inputs: Vec<CostBasisInput> = daily.iter().map(CostBasisInput::from).collect();
+        let series = cost_basis_series(&inputs, &prices);
+        let mut rep = build_realized_report(&series, &st.price_source);
+        if let Some(first) = rep.days.first_mut() {
+            if st.ext.realized_bad_mcap {
+                first.market_cap = first.supply * first.spot_price * 2.0 + 100.0;
+            }
+            if let Some(factor) = st.ext.realized_lie_rp {
+                first.realized_price *= factor;
+            }
+        }
+        // Serve bare array matching live `zecstats.com` `/api/realized`.
+        Json(serde_json::to_value(rep.days).unwrap())
+    }
+
+    async fn mock_valuation(State(st): State<Arc<ExtendedMockState>>) -> Json<Value> {
+        let daily = st.core.store.get_daily_stats(None, None).unwrap();
+        let (mut prices, _) = st.core.store.get_daily_price_map().unwrap();
+        if prices.is_empty() {
+            for d in &daily {
+                prices.insert(d.date.clone(), 50.0);
+            }
+        }
+        let inputs: Vec<CostBasisInput> = daily.iter().map(CostBasisInput::from).collect();
+        let series = cost_basis_series(&inputs, &prices);
+        let mut rep = build_valuation_report(&series, &st.price_source);
+        if st.ext.valuation_decreasing_thermocap && rep.days.len() >= 2 {
+            rep.days[1].thermocap = (rep.days[0].thermocap - 10.0).max(0.0);
+            if rep.days[0].thermocap == 0.0 {
+                rep.days[0].thermocap = 100.0;
+                rep.days[1].thermocap = 50.0;
+            }
+        }
+        if st.ext.valuation_bad_nupl
+            && let Some(first) = rep.days.first_mut()
+        {
+            first.mvrv = 2.0;
+            first.nupl = Some(0.99); // should be 0.5
+        }
+        if let Some(factor) = st.ext.valuation_lie_mvrv
+            && let Some(first) = rep.days.first_mut()
+        {
+            first.mvrv *= factor;
+            if first.mvrv > 0.0 {
+                first.nupl = Some(1.0 - 1.0 / first.mvrv);
+            }
+        }
+        Json(serde_json::to_value(rep).unwrap())
+    }
+
+    async fn mock_pnl(State(st): State<Arc<ExtendedMockState>>) -> Json<Value> {
+        let cohorts = st.core.store.get_utxo_pnl_cohorts().unwrap();
+        let (prices, _) = st.core.store.get_daily_price_map().unwrap();
+        let mut val = if let Some(rep) =
+            build_transparent_pnl(&cohorts, &prices, 60.0, &st.price_source)
+        {
+            serde_json::to_value(rep).unwrap()
+        } else {
+            json!({
+                "price_now": 60.0,
+                "transparent_zec": 1000.0,
+                "utxo_count": 5,
+                "pct_value_in_profit": 80.0,
+                "pct_count_in_profit": 80.0,
+                "unrealized_pnl_usd": 10000.0,
+                "avg_pnl_per_utxo": 2000.0,
+                "realized_price": 50.0,
+                "market_value_usd": 60000.0,
+                "cost_basis_usd": 50000.0,
+                "mvrv": 1.2,
+                "histogram": [
+                    { "cost": 40.0, "zec": 600.0, "in_profit": true },
+                    { "cost": 50.0, "zec": 400.0, "in_profit": true },
+                ]
+            })
+        };
+        if st.ext.pnl_bad_pct {
+            val["pct_value_in_profit"] = json!(105.0);
+        }
+        if let Some(factor) = st.ext.pnl_lie_rp
+            && let Some(rp) = val["realized_price"].as_f64()
+        {
+            val["realized_price"] = json!(rp * factor);
+        }
+        Json(val)
+    }
+
+    async fn mock_pool_pnl(State(st): State<Arc<ExtendedMockState>>) -> Json<Value> {
+        let daily = st.core.store.get_daily_stats(None, None).unwrap();
+        let cohorts = st.core.store.get_utxo_pnl_cohorts().unwrap();
+        let (prices, _) = st.core.store.get_daily_price_map().unwrap();
+        let mut val = if !prices.is_empty()
+            && let Some(rep) = build_pool_pnl(&daily, &cohorts, &prices, 60.0, &st.price_source)
+        {
+            serde_json::to_value(rep).unwrap()
+        } else {
+            json!({
+                "price_now": 60.0,
+                "pools": [
+                    {
+                        "pool": "Transparent",
+                        "exact": true,
+                        "zec": 1000.0,
+                        "pct_in_profit": 75.0,
+                        "realized_price": 45.0,
+                        "mvrv": 1.33,
+                        "histogram": [{ "cost": 45.0, "zec": 1000.0, "in_profit": true }],
+                    },
+                    {
+                        "pool": "Sprout",
+                        "exact": false,
+                        "zec": 100.0,
+                        "pct_in_profit": 50.0,
+                        "realized_price": 60.0,
+                        "mvrv": 1.0,
+                        "histogram": [{ "cost": 60.0, "zec": 100.0, "in_profit": false }],
+                    },
+                    {
+                        "pool": "Sapling",
+                        "exact": false,
+                        "zec": 500.0,
+                        "pct_in_profit": 60.0,
+                        "realized_price": 50.0,
+                        "mvrv": 1.2,
+                        "histogram": [{ "cost": 50.0, "zec": 500.0, "in_profit": true }],
+                    },
+                    {
+                        "pool": "Orchard",
+                        "exact": false,
+                        "zec": 2000.0,
+                        "pct_in_profit": 90.0,
+                        "realized_price": 35.0,
+                        "mvrv": 1.71,
+                        "histogram": [{ "cost": 35.0, "zec": 2000.0, "in_profit": true }],
+                    },
+                    {
+                        "pool": "Ironwood",
+                        "exact": false,
+                        "zec": 300.0,
+                        "pct_in_profit": 100.0,
+                        "realized_price": 40.0,
+                        "mvrv": 1.5,
+                        "histogram": [{ "cost": 40.0, "zec": 300.0, "in_profit": true }],
+                    },
+                ]
+            })
+        };
+        if let Some(pools) = val["pools"].as_array_mut() {
+            if st.ext.pool_pnl_missing_ironwood {
+                pools.retain(|p| p["pool"] != "Ironwood");
+            }
+            if st.ext.pool_pnl_bad_pct
+                && let Some(first) = pools.first_mut()
+            {
+                first["pct_in_profit"] = json!(-5.0);
+            }
+            if let Some(factor) = st.ext.pool_pnl_lie_rp {
+                for p in pools.iter_mut() {
+                    if p["pool"] == "Orchard"
+                        && let Some(rp) = p["realized_price"].as_f64()
+                    {
+                        p["realized_price"] = json!(rp * factor);
+                    }
+                }
+            }
+        }
+        Json(val)
+    }
+
+    fn seed_extended_pure_node_tables(store: &Store, blocks: &[BlockV2]) {
+        use crate::store::{
+            LargestWalletRow, SurvivalCohortCounts, TxTransparentValueRow,
+        };
+
+        let h0 = blocks[0].height;
+        let h1 = blocks[1].height;
+        let h2 = blocks[2].height;
+
+        // 1. Seed NU5 anchor block so `/api/inflation` covers NU5_HEIGHT..tip.
+        let nu5_ts = NaiveDate::from_ymd_opt(2022, 5, 31)
+            .unwrap()
+            .and_hms_opt(12, 0, 0)
+            .unwrap()
+            .and_utc()
+            .timestamp();
+        let nu5_pools = make_pools(
+            1_000_000 * ZAT,
+            10_000 * ZAT,
+            100_000 * ZAT,
+            50_000 * ZAT,
+            0,
+            0,
+            0,
+        );
+        store
+            .write_block_batch(
+                &[BlockBatchEntry {
+                    stats: BlockStats {
+                        height: NU5_HEIGHT,
+                        hash: format!("0000hash_{NU5_HEIGHT}"),
+                        time: nu5_ts,
+                        size: 1024,
+                        difficulty: 1_500_000.0,
+                        tx_count: 1,
+                        tx_transparent_only: 1,
+                        coinbase_zat: block_subsidy_zat(NU5_HEIGHT),
+                        end_pools: Some(nu5_pools),
+                        ..Default::default()
+                    },
+                    flows: Vec::new(),
+                    pool_transfers: vec![
+                        PoolTransfer {
+                            height: NU5_HEIGHT,
+                            from_pool: Pool::Transparent,
+                            to_pool: Pool::Orchard,
+                            amount_zat: 50_000 * ZAT,
+                        },
+                        PoolTransfer {
+                            height: NU5_HEIGHT,
+                            from_pool: Pool::Orchard,
+                            to_pool: Pool::Transparent,
+                            amount_zat: 1_000 * ZAT,
+                        },
+                    ],
+                    ironwood_sources: Vec::new(),
+                    ironwood_txs: Vec::new(),
+                    date: "2022-05-31".into(),
+                }],
+                None,
+            )
+            .unwrap();
+
+        // 2. Survival snapshots (two weeks; latest is 2026-11-30 with two cohorts)
+        store
+            .write_survival_snapshot(
+                "2026-11-23",
+                &[(
+                    "2026-11-16".into(),
+                    SurvivalCohortCounts {
+                        original_count: 10,
+                        original_zat: 1_000 * ZAT,
+                        surviving_count: 8,
+                        surviving_zat: 800 * ZAT,
+                    },
+                )],
+            )
+            .unwrap();
+        store
+            .write_survival_snapshot(
+                "2026-11-30",
+                &[
+                    (
+                        "2026-11-16".into(),
+                        SurvivalCohortCounts {
+                            original_count: 10,
+                            original_zat: 1_000 * ZAT,
+                            surviving_count: 6,
+                            surviving_zat: 600 * ZAT,
+                        },
+                    ),
+                    (
+                        "2026-11-23".into(),
+                        SurvivalCohortCounts {
+                            original_count: 5,
+                            original_zat: 500 * ZAT,
+                            surviving_count: 4,
+                            surviving_zat: 400 * ZAT,
+                        },
+                    ),
+                ],
+            )
+            .unwrap();
+
+        // 3. UTXO depth snapshots (historical milestone 2026-12-01 + edge 2026-12-03)
+        let mut depth_d1 = HashMap::new();
+        depth_d1.insert((1u64, 0u32), (0u8, 200 * ZAT));
+        depth_d1.insert((2u64, 0u32), (1u8, 300 * ZAT));
+        depth_d1.insert((3u64, 0u32), (2u8, 400 * ZAT));
+        depth_d1.insert((4u64, 0u32), (5u8, 500 * ZAT));
+        store.write_depth_snapshot("2026-12-01", &depth_d1).unwrap();
+        store.write_depth_snapshot("2026-12-03", &depth_d1).unwrap();
+
+        // 4. Transparent transaction values across day 1, day 2, and edge day 3
+        store
+            .write_tx_value_batch(
+                &[
+                    TxTransparentValueRow {
+                        height: h0,
+                        tx_idx: 1,
+                        date: "2026-12-01".into(),
+                        value_zat: 10 * ZAT,
+                        t_inputs: 1,
+                        t_outputs: 1,
+                        shields: false,
+                        deshields: false,
+                    },
+                    TxTransparentValueRow {
+                        height: h0,
+                        tx_idx: 2,
+                        date: "2026-12-01".into(),
+                        value_zat: 50 * ZAT,
+                        t_inputs: 1,
+                        t_outputs: 2,
+                        shields: false,
+                        deshields: false,
+                    },
+                    TxTransparentValueRow {
+                        height: h0,
+                        tx_idx: 3,
+                        date: "2026-12-01".into(),
+                        value_zat: 200 * ZAT,
+                        t_inputs: 2,
+                        t_outputs: 1,
+                        shields: false,
+                        deshields: false,
+                    },
+                    TxTransparentValueRow {
+                        height: h1,
+                        tx_idx: 1,
+                        date: "2026-12-02".into(),
+                        value_zat: 25 * ZAT,
+                        t_inputs: 1,
+                        t_outputs: 1,
+                        shields: false,
+                        deshields: false,
+                    },
+                    TxTransparentValueRow {
+                        height: h2,
+                        tx_idx: 1,
+                        date: "2026-12-03".into(),
+                        value_zat: 75 * ZAT,
+                        t_inputs: 1,
+                        t_outputs: 1,
+                        shields: false,
+                        deshields: false,
+                    },
+                ],
+                None,
+                Some(h2),
+            )
+            .unwrap();
+        store.recompute_tx_values_for_date("2026-12-01").unwrap();
+        store.recompute_tx_values_for_date("2026-12-02").unwrap();
+        store.recompute_tx_values_for_date("2026-12-03").unwrap();
+
+        // 5. Activity daily rollup for day 1 & day 2 (plus edge day 3)
+        store
+            .write_activity_batch(
+                &[
+                    TransparentActivityRow {
+                        height: h0,
+                        tx_idx: 3,
+                        vin_idx: 0,
+                        date: "2026-12-01".into(),
+                        value_zat: 80 * ZAT,
+                        dwell_secs: 7200,
+                        is_shield: false,
+                        origin_deshielded: false,
+                        is_sweep_shaped: true,
+                    },
+                    TransparentActivityRow {
+                        height: h2,
+                        tx_idx: 1,
+                        vin_idx: 0,
+                        date: "2026-12-03".into(),
+                        value_zat: 40 * ZAT,
+                        dwell_secs: 100,
+                        is_shield: false,
+                        origin_deshielded: false,
+                        is_sweep_shaped: false,
+                    },
+                ],
+                None,
+                Some(h2),
+            )
+            .unwrap();
+        store.recompute_activity_rollup_for_date("2026-12-01").unwrap();
+        store.recompute_activity_rollup_for_date("2026-12-02").unwrap();
+        store.recompute_activity_rollup_for_date("2026-12-03").unwrap();
+
+        // 6. Largest wallets (pure node addresses & balances only)
+        store
+            .replace_largest_wallets(&[
+                LargestWalletRow {
+                    address: "t1whaleOne1111111111111111111111111".into(),
+                    script_type: "p2pkh".into(),
+                    balance_zat: 50_000 * ZAT,
+                    utxo_count: 12,
+                    updated_at: "2026-12-03T06:00:00Z".into(),
+                },
+                LargestWalletRow {
+                    address: "t3whaleTwo2222222222222222222222222".into(),
+                    script_type: "p2sh".into(),
+                    balance_zat: 20_000 * ZAT,
+                    utxo_count: 4,
+                    updated_at: "2026-12-03T06:00:00Z".into(),
+                },
+            ])
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn verify_remote_extended_pure_node_endpoints_pass_when_honest() {
+        let (rpc, store, blocks, _) = build_valid_fixture();
+        seed_extended_pure_node_tables(&store, &blocks);
+
+        let url = spawn_extended_mock_zecstats(ExtendedMockState {
+            core: MockServerState {
+                store: store.clone(),
+                tamper: Tamper::default(),
+                tip_block: blocks.last().unwrap().clone(),
+                all_blocks: blocks,
+            },
+            ext: ExtendedTamper::default(),
+            price_source: "zecstats".into(),
+        })
+        .await;
+
+        let opts = VerifyOptions {
+            base_url: url,
+            mode: VerifyMode::Full,
+            ..VerifyOptions::default()
+        };
+        let report = verify_remote(&rpc, &store, &opts).await.unwrap();
+        assert!(
+            report.ok,
+            "expected clean verification, failures: {:?}",
+            report
+                .endpoints
+                .iter()
+                .filter(|e| e.status == CheckStatus::Fail)
+                .collect::<Vec<_>>()
+        );
+        assert_eq!(report.failed_endpoints, 0);
+
+        for ep_name in [
+            "/api/utxo-survival?latest=1",
+            "/api/utxo-depth",
+            "/api/tx-values?class=transparent",
+            "/api/activity?window=daily",
+            "/api/largest-wallets",
+            "/api/inflation",
+            "/privacy-suggestions.json",
+        ] {
+            let ep = report
+                .endpoints
+                .iter()
+                .find(|e| e.endpoint == ep_name)
+                .unwrap_or_else(|| panic!("missing endpoint {ep_name}"));
+            assert_eq!(ep.status, CheckStatus::Pass, "{ep_name}: {ep:?}");
+            assert!(ep.mismatches.is_empty(), "{ep_name}: {:?}", ep.mismatches);
+        }
+    }
+
+    #[tokio::test]
+    async fn verify_remote_extended_pure_node_endpoints_detect_tampering() {
+        let (rpc, store, blocks, _) = build_valid_fixture();
+        seed_extended_pure_node_tables(&store, &blocks);
+
+        let url = spawn_extended_mock_zecstats(ExtendedMockState {
+            core: MockServerState {
+                store: store.clone(),
+                tamper: Tamper::default(),
+                tip_block: blocks.last().unwrap().clone(),
+                all_blocks: blocks,
+            },
+            ext: ExtendedTamper {
+                survival_exceeds_orig: true,
+                depth_lie_hist: true,
+                tx_values_lie_p50: true,
+                activity_lie_exchanges: true,
+                wallets_bad_top20: true,
+                inflation_lie_min_bal: true,
+                privacy_bad_rank: true,
+                ..ExtendedTamper::default()
+            },
+            price_source: "zecstats".into(),
+        })
+        .await;
+
+        let opts = VerifyOptions {
+            base_url: url,
+            mode: VerifyMode::Full,
+            ..VerifyOptions::default()
+        };
+        let report = verify_remote(&rpc, &store, &opts).await.unwrap();
+        assert!(!report.ok);
+
+        for (ep_name, expected_field) in [
+            ("/api/utxo-survival?latest=1", "survival_bounds"),
+            ("/api/utxo-depth", "total_zat"),
+            ("/api/tx-values?class=transparent", "p50_zat"),
+            ("/api/activity?window=daily", "exchanges_zat"),
+            ("/api/largest-wallets", "top20_zat"),
+            ("/api/inflation", "min_balance_zec"),
+            ("/privacy-suggestions.json", "len"),
+        ] {
+            let ep = report
+                .endpoints
+                .iter()
+                .find(|e| e.endpoint == ep_name)
+                .unwrap_or_else(|| panic!("missing endpoint {ep_name}"));
+            assert_eq!(ep.status, CheckStatus::Fail, "{ep_name}: {ep:?}");
+            assert!(
+                ep.mismatches.iter().any(|m| m.field == expected_field),
+                "{ep_name}: expected mismatch on '{expected_field}', got {:?}",
+                ep.mismatches
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn verify_remote_extended_pure_node_skips_cleanly_when_backfills_empty() {
+        let (rpc, store, blocks, _) = build_valid_fixture();
+        // Server has seeded tables, but local `store` has NO survival/depth/tx_values/
+        // activity_rollup/largest_wallets/NU5 anchor.
+        let remote_store = Store::open_in_memory().unwrap();
+        let (_, seeded_remote, remote_blocks, _) = build_valid_fixture();
+        seed_extended_pure_node_tables(&seeded_remote, &remote_blocks);
+        drop(remote_store);
+
+        let url = spawn_extended_mock_zecstats(ExtendedMockState {
+            core: MockServerState {
+                store: seeded_remote,
+                tamper: Tamper::default(),
+                tip_block: blocks.last().unwrap().clone(),
+                all_blocks: blocks,
+            },
+            ext: ExtendedTamper::default(),
+            price_source: "zecstats".into(),
+        })
+        .await;
+
+        let opts = VerifyOptions {
+            base_url: url,
+            mode: VerifyMode::Full,
+            ..VerifyOptions::default()
+        };
+        let report = verify_remote(&rpc, &store, &opts).await.unwrap();
+        assert!(report.ok, "unexpected failure: {:?}", report.endpoints);
+        assert_eq!(report.failed_endpoints, 0);
+
+        for (ep_name, expected_hint) in [
+            ("/api/utxo-survival?latest=1", "sync --survival"),
+            ("/api/utxo-depth", "sync --depth"),
+            ("/api/tx-values?class=transparent", "sync --tx-values"),
+            ("/api/activity?window=daily", "sync --activity"),
+            ("/api/largest-wallets", "sync --utxo --largest-wallets"),
+            ("/api/inflation", "NU5"),
+        ] {
+            let ep = report
+                .endpoints
+                .iter()
+                .find(|e| e.endpoint == ep_name)
+                .unwrap();
+            assert_eq!(ep.status, CheckStatus::Skip, "{ep_name}: {ep:?}");
+            assert!(
+                ep.note.contains(expected_hint),
+                "{ep_name}: expected hint '{expected_hint}' in '{}'",
+                ep.note
+            );
+        }
+
+        // `/privacy-suggestions.json` is purely structural and passes without local cache.
+        let ps = report
+            .endpoints
+            .iter()
+            .find(|e| e.endpoint == "/privacy-suggestions.json")
+            .unwrap();
+        assert_eq!(ps.status, CheckStatus::Pass, "{ps:?}");
+    }
+
+    #[tokio::test]
+    async fn verify_remote_hybrid_price_endpoints_skip_with_disclosure_when_unpriced() {
+        let (rpc, store, blocks, _) = build_valid_fixture();
+        seed_extended_pure_node_tables(&store, &blocks);
+        // Local store has ZERO rows in `daily_prices`.
+
+        // 1. Honest remote hybrid endpoints -> all 4 Skip with explicit price disclosure!
+        let url_clean = spawn_extended_mock_zecstats(ExtendedMockState {
+            core: MockServerState {
+                store: store.clone(),
+                tamper: Tamper::default(),
+                tip_block: blocks.last().unwrap().clone(),
+                all_blocks: blocks.clone(),
+            },
+            ext: ExtendedTamper::default(),
+            price_source: "zecstats".into(),
+        })
+        .await;
+
+        let report_clean = verify_remote(
+            &rpc,
+            &store,
+            &VerifyOptions {
+                base_url: url_clean,
+                mode: VerifyMode::Full,
+                ..VerifyOptions::default()
+            },
+        )
+        .await
+        .unwrap();
+        assert!(
+            report_clean.ok,
+            "unexpected failure in unpriced hybrid verify: {:?}",
+            report_clean
+                .endpoints
+                .iter()
+                .filter(|e| e.status == CheckStatus::Fail)
+                .collect::<Vec<_>>()
+        );
+        for ep_name in ["/api/realized", "/api/valuation", "/api/pnl", "/api/pool-pnl"] {
+            let ep = report_clean
+                .endpoints
+                .iter()
+                .find(|e| e.endpoint == ep_name)
+                .unwrap();
+            assert_eq!(ep.status, CheckStatus::Skip, "{ep_name}: {ep:?}");
+            assert!(
+                ep.note.contains("--price-source") && ep.note.contains("sync --prices"),
+                "{ep_name}: expected explicit price disclosure hint, got '{}'",
+                ep.note
+            );
+        }
+
+        // 2. Structural tampering on hybrid endpoints MUST still fail even when unpriced!
+        let url_tampered = spawn_extended_mock_zecstats(ExtendedMockState {
+            core: MockServerState {
+                store: store.clone(),
+                tamper: Tamper::default(),
+                tip_block: blocks.last().unwrap().clone(),
+                all_blocks: blocks,
+            },
+            ext: ExtendedTamper {
+                realized_bad_mcap: true,
+                valuation_decreasing_thermocap: true,
+                pnl_bad_pct: true,
+                pool_pnl_missing_ironwood: true,
+                ..ExtendedTamper::default()
+            },
+            price_source: "zecstats".into(),
+        })
+        .await;
+
+        let report_tampered = verify_remote(
+            &rpc,
+            &store,
+            &VerifyOptions {
+                base_url: url_tampered,
+                mode: VerifyMode::Full,
+                ..VerifyOptions::default()
+            },
+        )
+        .await
+        .unwrap();
+        assert!(!report_tampered.ok);
+        for ep_name in ["/api/realized", "/api/valuation", "/api/pnl", "/api/pool-pnl"] {
+            let ep = report_tampered
+                .endpoints
+                .iter()
+                .find(|e| e.endpoint == ep_name)
+                .unwrap();
+            assert_eq!(ep.status, CheckStatus::Fail, "{ep_name}: {ep:?}");
+            assert!(!ep.mismatches.is_empty());
+        }
+    }
+
+    #[tokio::test]
+    async fn verify_remote_hybrid_price_endpoints_pass_and_detect_tampering_when_priced() {
+        use crate::prices::DailyPrice;
+
+        let (rpc, store, blocks, _) = build_valid_fixture();
+
+        // Seed genesis anchor daily_stats + blocks (height 1 on 2016-11-01) so
+        // full-history realized & valuation cross-checks activate cleanly!
+        let genesis_specs = [
+            ("2016-11-01", 1i64, 1_000 * ZAT, 100.0),
+            ("2016-11-02", 2i64, 2_000 * ZAT, 110.0),
+            ("2016-11-03", 3i64, 3_000 * ZAT, 120.0),
+        ];
+        for (date, h, supply_zat, price) in genesis_specs {
+            let ts = NaiveDate::parse_from_str(date, "%Y-%m-%d")
+                .unwrap()
+                .and_hms_opt(12, 0, 0)
+                .unwrap()
+                .and_utc()
+                .timestamp();
+            let pools = make_pools(supply_zat, 0, 0, 0, 0, 0, 0);
+            let bs = BlockStats {
+                height: h,
+                hash: format!("0000genesis_{h}"),
+                time: ts,
+                size: 1024,
+                difficulty: 100.0,
+                tx_count: 1,
+                tx_transparent_only: 1,
+                coinbase_zat: 1_000 * ZAT,
+                end_pools: Some(pools),
+                ..Default::default()
+            };
+            store
+                .write_block_batch(
+                    &[BlockBatchEntry {
+                        stats: bs,
+                        flows: Vec::new(),
+                        pool_transfers: Vec::new(),
+                        ironwood_sources: Vec::new(),
+                        ironwood_txs: Vec::new(),
+                        date: date.into(),
+                    }],
+                    None,
+                )
+                .unwrap();
+            let blks = store.get_blocks_for_date(date).unwrap();
+            let d = aggregate_blocks_into_daily(date, &blks, 0, 0).unwrap();
+            store.upsert_daily_stats(&d).unwrap();
+            store
+                .upsert_daily_prices(&[DailyPrice {
+                    date: date.into(),
+                    zec_usd: price,
+                    source: "zecstats".into(),
+                }])
+                .unwrap();
+        }
+        store
+            .upsert_daily_prices(&[
+                DailyPrice {
+                    date: "2026-12-01".into(),
+                    zec_usd: 50.0,
+                    source: "zecstats".into(),
+                },
+                DailyPrice {
+                    date: "2026-12-02".into(),
+                    zec_usd: 55.0,
+                    source: "zecstats".into(),
+                },
+                DailyPrice {
+                    date: "2026-12-03".into(),
+                    zec_usd: 60.0,
+                    source: "zecstats".into(),
+                },
+            ])
+            .unwrap();
+        store.rebuild_pnl_cohorts().unwrap();
+
+        // 1. Honest priced run -> all 4 hybrid endpoints PASS!
+        let url_clean = spawn_extended_mock_zecstats(ExtendedMockState {
+            core: MockServerState {
+                store: store.clone(),
+                tamper: Tamper::default(),
+                tip_block: blocks.last().unwrap().clone(),
+                all_blocks: blocks.clone(),
+            },
+            ext: ExtendedTamper::default(),
+            price_source: "zecstats".into(),
+        })
+        .await;
+
+        let report_clean = verify_remote(
+            &rpc,
+            &store,
+            &VerifyOptions {
+                base_url: url_clean,
+                mode: VerifyMode::Full,
+                ..VerifyOptions::default()
+            },
+        )
+        .await
+        .unwrap();
+        assert!(
+            report_clean.ok,
+            "clean priced verify failed: {:?}",
+            report_clean
+                .endpoints
+                .iter()
+                .filter(|e| e.status == CheckStatus::Fail)
+                .collect::<Vec<_>>()
+        );
+        for ep_name in ["/api/realized", "/api/valuation", "/api/pnl", "/api/pool-pnl"] {
+            let ep = report_clean
+                .endpoints
+                .iter()
+                .find(|e| e.endpoint == ep_name)
+                .unwrap();
+            assert_eq!(ep.status, CheckStatus::Pass, "{ep_name}: {ep:?}");
+            assert!(
+                ep.note.contains("zecstats"),
+                "{ep_name}: expected price source disclosure in '{}'",
+                ep.note
+            );
+        }
+
+        // 2. Tampered priced run -> all 4 hybrid endpoints FAIL with exact diffs!
+        let url_tampered = spawn_extended_mock_zecstats(ExtendedMockState {
+            core: MockServerState {
+                store: store.clone(),
+                tamper: Tamper::default(),
+                tip_block: blocks.last().unwrap().clone(),
+                all_blocks: blocks,
+            },
+            ext: ExtendedTamper {
+                realized_lie_rp: Some(1.10), // +10% > 0.1% zecstats tolerance
+                valuation_lie_mvrv: Some(1.10),
+                pnl_lie_rp: Some(1.10),
+                pool_pnl_lie_rp: Some(1.25),
+                ..ExtendedTamper::default()
+            },
+            price_source: "zecstats".into(),
+        })
+        .await;
+
+        let report_tampered = verify_remote(
+            &rpc,
+            &store,
+            &VerifyOptions {
+                base_url: url_tampered,
+                mode: VerifyMode::Full,
+                ..VerifyOptions::default()
+            },
+        )
+        .await
+        .unwrap();
+        assert!(!report_tampered.ok);
+        for (ep_name, field) in [
+            ("/api/realized", "realized_price"),
+            ("/api/valuation", "mvrv"),
+            ("/api/pnl", "realized_price"),
+            ("/api/pool-pnl", "realized_price"),
+        ] {
+            let ep = report_tampered
+                .endpoints
+                .iter()
+                .find(|e| e.endpoint == ep_name)
+                .unwrap();
+            assert_eq!(ep.status, CheckStatus::Fail, "{ep_name}: {ep:?}");
+            assert!(
+                ep.mismatches.iter().any(|m| m.field == field),
+                "{ep_name}: expected mismatch on '{field}', got {:?}",
+                ep.mismatches
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn verify_remote_rejects_inverted_date_range_and_handles_warming_privacy_cache() {
+        let (rpc, store, blocks, _) = build_valid_fixture();
+        seed_extended_pure_node_tables(&store, &blocks);
+
+        // Inverted from_date > to_date must bail before any network traffic.
+        let err = verify_remote(
+            &rpc,
+            &store,
+            &VerifyOptions {
+                base_url: "http://127.0.0.1:1".into(),
+                from_date: Some("2026-12-10".into()),
+                to_date: Some("2026-12-01".into()),
+                ..VerifyOptions::default()
+            },
+        )
+        .await
+        .unwrap_err();
+        assert!(err.to_string().contains("invalid date range"));
+
+        // Remote `/privacy-suggestions.json` returning `{"status":"computing"}` must Skip cleanly.
+        let url = spawn_extended_mock_zecstats(ExtendedMockState {
+            core: MockServerState {
+                store: store.clone(),
+                tamper: Tamper::default(),
+                tip_block: blocks.last().unwrap().clone(),
+                all_blocks: blocks,
+            },
+            ext: ExtendedTamper {
+                privacy_computing: true,
+                ..ExtendedTamper::default()
+            },
+            price_source: "zecstats".into(),
+        })
+        .await;
+        let report = verify_remote(
+            &rpc,
+            &store,
+            &VerifyOptions {
+                base_url: url,
+                mode: VerifyMode::Full,
+                ..VerifyOptions::default()
+            },
+        )
+        .await
+        .unwrap();
+        assert!(report.ok, "unexpected failure: {:?}", report.endpoints);
+        let ps = report
+            .endpoints
+            .iter()
+            .find(|e| e.endpoint == "/privacy-suggestions.json")
+            .unwrap();
+        assert_eq!(ps.status, CheckStatus::Skip, "{ps:?}");
+        assert!(ps.note.contains("status='computing'"));
     }
 }

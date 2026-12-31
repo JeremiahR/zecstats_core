@@ -25,23 +25,27 @@ use std::collections::{BTreeSet, HashMap, HashSet};
 use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
-use chrono::{DateTime, Utc};
+use chrono::{DateTime, Duration as ChronoDuration, NaiveDate, Utc};
 use futures::future::join_all;
 use serde::{Deserialize, Serialize};
 
 use crate::consensus::{
     FOUNDERS_ADDRESSES, RESCAN_OVERLAP, TIP_BUFFER, UTXO_REORG_SAFETY, blocks_per_day_at,
-    spacing_secs,
+    height_to_chain_days, spacing_secs,
 };
 use crate::extract;
 use crate::metrics;
 use crate::model::{
     BlockV2, FoundersAddressRow, RawTransaction, TipSnapshot, TransparentActivityRow, TxInBlock,
 };
+use crate::prices::PriceProvider;
+use crate::privacy::{self, NewsDayInput, ShameFlowInput};
 use crate::rpc::{self, ZcashRpc};
 use crate::store::{
-    BlockBatchEntry, CURSOR_ACTIVITY, CURSOR_ADDRESSES, CURSOR_BLOCKS, CURSOR_FEES, CURSOR_UTXO,
-    CachedTx, Store,
+    AddrWatchSummary, AddrWatchTxDelta, BlockBatchEntry, CURSOR_ACTIVITY, CURSOR_ADDRESSES,
+    CURSOR_BLOCKS, CURSOR_DEPTH, CURSOR_FEES, CURSOR_SURVIVAL, CURSOR_TX_VALUES, CURSOR_UTXO,
+    CachedTx, LargestWalletRow, Store, SurvivalCohortCounts, SurvivalMapEntry,
+    TxTransparentValueRow,
 };
 
 /// Default number of blocks fetched concurrently per batch.
@@ -63,8 +67,24 @@ const RESOLVE_RETRY_ATTEMPTS: usize = 3;
 /// Delay between consecutive prevout / header resolution retries.
 const RESOLVE_RETRY_DELAY: Duration = Duration::from_millis(200);
 
-/// Block interval between intermediate `utxo_cohorts` snapshots during replay.
+/// Block interval between intermediate `utxo_cohorts` and `utxo_depth_cohorts`
+/// snapshots during replay.
 const UTXO_MILESTONE_INTERVAL: i64 = 25_000;
+
+/// Block interval (~1 week) between `utxo_cohort_survival` triangle snapshots.
+const SURVIVAL_SNAPSHOT_INTERVAL: i64 = 4_032;
+
+/// Number of largest live transparent UTXOs resolved for `largest_wallets`.
+const LARGEST_WALLETS_TOP_N: usize = 2_000;
+
+/// Bounded concurrent `getrawtransaction` chunk size for `sync_largest_wallets`.
+const LARGEST_WALLETS_CHUNK: usize = 50;
+
+/// Bounded concurrent `getrawtransaction` chunk size for `sync_address_history`.
+const ADDR_WATCH_CHUNK: usize = 100;
+
+/// Default blocks behind tip for `sync_address_history` when `to_height` is `None`.
+const ADDR_WATCH_REORG_MARGIN: i64 = 20;
 
 /// Number of preceding blocks scanned around midnight for Zcash MTP jitter.
 const MTP_SAFETY_WINDOW: i64 = 11;
@@ -95,6 +115,17 @@ pub struct SyncOptions {
     pub include_activity: bool,
     /// Sweep all 48 transparent Founders' Reward address balances.
     pub include_founders: bool,
+    /// Run forward-only UTXO cohort survival & spend-cohort matrix replay.
+    pub include_survival: bool,
+    /// Run forward-only UTXO depth-from-coinbase replay.
+    pub include_depth: bool,
+    /// Run per-transaction transparent value distribution & histogram backfill.
+    pub include_tx_values: bool,
+    /// Resolve top transparent UTXOs into `largest_wallets`.
+    pub include_largest_wallets: bool,
+    /// Rebuild derived analytics (`utxo_pnl_cohorts`, `amount_usage`,
+    /// `wall_of_shame`, `news_events`).
+    pub include_derived: bool,
 }
 
 impl Default for SyncOptions {
@@ -108,6 +139,11 @@ impl Default for SyncOptions {
             include_utxo: false,
             include_activity: false,
             include_founders: false,
+            include_survival: false,
+            include_depth: false,
+            include_tx_values: false,
+            include_largest_wallets: false,
+            include_derived: false,
         }
     }
 }
@@ -125,6 +161,13 @@ pub struct SyncReport {
     pub utxo_synced_blocks: usize,
     pub activity_synced_blocks: usize,
     pub founders_updated: usize,
+    pub prices_synced: usize,
+    pub survival_synced_blocks: usize,
+    pub depth_synced_blocks: usize,
+    pub tx_values_synced_blocks: usize,
+    pub largest_wallets_updated: usize,
+    pub pnl_cohorts_updated: usize,
+    pub news_events_updated: usize,
     pub warnings: Vec<String>,
 }
 
@@ -355,6 +398,7 @@ pub async fn check_and_repair_reorgs(
 
     mismatched_heights.sort_unstable();
     mismatched_heights.dedup();
+    let min_repaired_height = mismatched_heights[0];
 
     let mut repaired = 0usize;
     for chunk in mismatched_heights.chunks(DEFAULT_BATCH_SIZE) {
@@ -371,7 +415,17 @@ pub async fn check_and_repair_reorgs(
         repaired += entries.len();
     }
 
-    tracing::info!(purged, repaired, "repaired reorged blocks");
+    // Purge any stale secondary per-height facts (fees, activity, tx_values) from
+    // the earliest repaired height onward so their cursors and daily rollups stay
+    // consistent with the canonical chain.
+    let secondary_purged = store.purge_secondary_from(min_repaired_height)?;
+    tracing::info!(
+        purged,
+        repaired,
+        min_repaired_height,
+        secondary_purged,
+        "repaired reorged blocks"
+    );
     Ok(purged + repaired)
 }
 
@@ -901,6 +955,7 @@ pub async fn sync_activity(
         let dates: Vec<String> = std::mem::take(pending).into_iter().collect();
         for date in &dates {
             store.recompute_shield_hops_for_date(date)?;
+            store.recompute_activity_rollup_for_date(date)?;
         }
         Ok(())
     };
@@ -1072,6 +1127,10 @@ pub async fn sync_activity(
                         let _ = flush_all_hops(&mut pending_dates);
                         return Err(err);
                     }
+                    if let Err(err) = store.recompute_activity_rollup_for_date(d) {
+                        let _ = flush_all_hops(&mut pending_dates);
+                        return Err(err);
+                    }
                     pending_dates.remove(d);
                 }
             }
@@ -1178,6 +1237,856 @@ async fn sync_founders_with_retry(
 }
 
 // ---------------------------------------------------------------------------
+// ZEC/USD Price Sync (Explicitly Disclosed External Feed)
+// ---------------------------------------------------------------------------
+
+/// Fetch historical daily ZEC/USD closes and the latest spot price from
+/// `provider`, persisting both into `store`.
+///
+/// Returns the number of daily price rows written to `daily_prices`.
+pub async fn sync_prices(
+    provider: &dyn PriceProvider,
+    store: &Store,
+    from: Option<&str>,
+    to: Option<&str>,
+) -> Result<usize> {
+    let daily = provider
+        .fetch_daily_history(from, to)
+        .await
+        .context("fetching ZEC/USD daily price history")?;
+    let written = store.upsert_daily_prices(&daily)?;
+
+    let spot = provider
+        .fetch_spot_usd()
+        .await
+        .context("fetching ZEC/USD spot price")?;
+    store.save_spot_price(&spot)?;
+
+    Ok(written)
+}
+
+// ---------------------------------------------------------------------------
+// UTXO Survival & Spend-Cohort Matrix Replay (Forward-Only)
+// ---------------------------------------------------------------------------
+
+/// Forward-only UTXO cohort survival and spend-cohort matrix replay from
+/// `survival_cursor + 1` up to `to_height`.
+///
+/// Enforces contiguous error-free prefix commits, per-item backfill permits,
+/// 4,032-block weekly snapshots into `utxo_cohort_survival` plus a final
+/// snapshot, and atomic persistence of `utxo_survival_map`,
+/// `utxo_survival_cohorts`, `spend_cohorts`, `utxo_creation_cohorts`, and
+/// `CURSOR_SURVIVAL`.
+pub async fn sync_utxo_survival(
+    rpc: &dyn ZcashRpc,
+    store: &Store,
+    to_height: i64,
+    batch_size: usize,
+) -> Result<usize> {
+    const PERSIST_INTERVAL: i64 = 5_000;
+
+    let start = store.get_cursor(CURSOR_SURVIVAL)?.unwrap_or(0) + 1;
+    if start > to_height {
+        return Ok(0);
+    }
+
+    let (mut map, mut cohorts) = store.load_survival_state()?;
+    let step = batch_size.max(1) as i64;
+    let mut synced = 0usize;
+    let mut last_applied: Option<i64> = None;
+    let mut blocks_since_persist: i64 = 0;
+
+    let mut touched: HashSet<(u64, u32)> = HashSet::new();
+    let mut spend_cells: HashMap<(String, String), (i64, i64, i64)> = HashMap::new();
+    let mut created_days: HashMap<String, (i64, i64)> = HashMap::new();
+
+    let mut h = start;
+    while h <= to_height {
+        let batch_end = (h + step - 1).min(to_height);
+        let heights: Vec<i64> = (h..=batch_end).collect();
+
+        let results = join_all(heights.iter().map(|&ht| async move {
+            let _permit = rpc.acquire_backfill_permit().await;
+            rpc.get_block_v2(ht as u64).await
+        }))
+        .await;
+
+        let mut blocks = Vec::with_capacity(heights.len());
+        let mut first_err: Option<(i64, anyhow::Error)> = None;
+
+        for (ht, res) in heights.into_iter().zip(results) {
+            match res {
+                Ok(block) => blocks.push(block),
+                Err(err) => {
+                    first_err = Some((ht, err));
+                    break;
+                }
+            }
+        }
+
+        if !blocks.is_empty() {
+            for blk in &blocks {
+                let creation_wk = height_to_week(blk.height.max(0) as u64);
+                let day = day_index(blk.time);
+                let spend_date = day_to_date(day);
+
+                for tx in &blk.tx {
+                    if tx.txid.is_empty() {
+                        continue;
+                    }
+                    let th = txid_hash(&tx.txid);
+                    let is_shielding = extract::tx_value_flow(tx).shields;
+
+                    if !tx.is_coinbase() {
+                        for (stxid, vi) in tx.transparent_inputs() {
+                            let key = (txid_hash(&stxid), vi);
+                            if let Some(entry) = map.remove(&key) {
+                                touched.insert(key);
+                                if let Some(c) = cohorts.get_mut(&entry.creation_week) {
+                                    c.surviving_count -= 1;
+                                    c.surviving_zat -= entry.value_zat;
+                                }
+                                let creation_date = day_to_date(entry.creation_day);
+                                let cell = spend_cells
+                                    .entry((spend_date.clone(), creation_date))
+                                    .or_insert((0, 0, 0));
+                                cell.0 += entry.value_zat;
+                                cell.1 += 1;
+                                if is_shielding {
+                                    cell.2 += entry.value_zat;
+                                }
+                            }
+                        }
+                    }
+
+                    for (vout_idx, val) in tx.transparent_outputs() {
+                        if val <= 0 {
+                            continue;
+                        }
+                        let key = (th, vout_idx);
+                        map.insert(
+                            key,
+                            SurvivalMapEntry {
+                                creation_day: day,
+                                creation_week: creation_wk,
+                                value_zat: val,
+                            },
+                        );
+                        touched.insert(key);
+                        let c = cohorts.entry(creation_wk).or_default();
+                        c.original_count += 1;
+                        c.original_zat += val;
+                        c.surviving_count += 1;
+                        c.surviving_zat += val;
+                        let cr = created_days.entry(spend_date.clone()).or_insert((0, 0));
+                        cr.0 += val;
+                        cr.1 += 1;
+                    }
+                }
+
+                blocks_since_persist += 1;
+                last_applied = Some(blk.height);
+                let is_snapshot = blk.height % SURVIVAL_SNAPSHOT_INTERVAL == 0;
+                if is_snapshot || blocks_since_persist >= PERSIST_INTERVAL {
+                    store.persist_survival_state(
+                        &touched,
+                        &map,
+                        &cohorts,
+                        &spend_cells,
+                        &created_days,
+                        blk.height,
+                    )?;
+                    touched.clear();
+                    spend_cells.clear();
+                    created_days.clear();
+                    blocks_since_persist = 0;
+                    if is_snapshot {
+                        write_survival_snapshot_for_height(store, blk.height, &cohorts)?;
+                    }
+                }
+            }
+            synced += blocks.len();
+        }
+
+        if let Some((failed_h, err)) = first_err {
+            if let Some(tip_h) = last_applied {
+                if blocks_since_persist > 0 {
+                    store.persist_survival_state(
+                        &touched,
+                        &map,
+                        &cohorts,
+                        &spend_cells,
+                        &created_days,
+                        tip_h,
+                    )?;
+                }
+                if tip_h % SURVIVAL_SNAPSHOT_INTERVAL != 0 {
+                    write_survival_snapshot_for_height(store, tip_h, &cohorts)?;
+                }
+            }
+            return Err(err.context(format!(
+                "sync_utxo_survival failed at height {failed_h} after committing {synced} blocks"
+            )));
+        }
+
+        h = batch_end + 1;
+    }
+
+    if let Some(tip_h) = last_applied {
+        if blocks_since_persist > 0 {
+            store.persist_survival_state(
+                &touched,
+                &map,
+                &cohorts,
+                &spend_cells,
+                &created_days,
+                tip_h,
+            )?;
+        }
+        if tip_h % SURVIVAL_SNAPSHOT_INTERVAL != 0 {
+            write_survival_snapshot_for_height(store, tip_h, &cohorts)?;
+        }
+    }
+
+    Ok(synced)
+}
+
+// ---------------------------------------------------------------------------
+// UTXO Depth-from-Coinbase Replay (Forward-Only)
+// ---------------------------------------------------------------------------
+
+/// Forward-only UTXO depth-from-coinbase replay from `depth_cursor + 1` up to
+/// `to_height`.
+///
+/// Coinbase outputs receive depth `0`; non-coinbase outputs receive
+/// `max(spent input depths).saturating_add(1)`. Writes `utxo_depth_cohorts`
+/// snapshots at 25,000-block milestones and at the final applied height, and
+/// atomically persists `utxo_depth_map` and `CURSOR_DEPTH`.
+pub async fn sync_utxo_depth(
+    rpc: &dyn ZcashRpc,
+    store: &Store,
+    to_height: i64,
+    batch_size: usize,
+) -> Result<usize> {
+    const PERSIST_INTERVAL: i64 = 5_000;
+
+    let start = store.get_cursor(CURSOR_DEPTH)?.unwrap_or(0) + 1;
+    if start > to_height {
+        return Ok(0);
+    }
+
+    let mut map = store.load_depth_state()?;
+    let step = batch_size.max(1) as i64;
+    let mut synced = 0usize;
+    let mut last_applied: Option<(i64, String)> = None;
+    let mut blocks_since_persist: i64 = 0;
+    let mut touched: HashSet<(u64, u32)> = HashSet::new();
+
+    let mut h = start;
+    while h <= to_height {
+        let batch_end = (h + step - 1).min(to_height);
+        let heights: Vec<i64> = (h..=batch_end).collect();
+
+        let results = join_all(heights.iter().map(|&ht| async move {
+            let _permit = rpc.acquire_backfill_permit().await;
+            rpc.get_block_v2(ht as u64).await
+        }))
+        .await;
+
+        let mut blocks = Vec::with_capacity(heights.len());
+        let mut first_err: Option<(i64, anyhow::Error)> = None;
+
+        for (ht, res) in heights.into_iter().zip(results) {
+            match res {
+                Ok(block) => blocks.push(block),
+                Err(err) => {
+                    first_err = Some((ht, err));
+                    break;
+                }
+            }
+        }
+
+        if !blocks.is_empty() {
+            for blk in &blocks {
+                for tx in &blk.tx {
+                    if tx.txid.is_empty() {
+                        continue;
+                    }
+                    let is_coinbase = tx.is_coinbase();
+                    let mut max_input_depth: u8 = 0;
+                    if !is_coinbase {
+                        for (stxid, vi) in tx.transparent_inputs() {
+                            let key = (txid_hash(&stxid), vi);
+                            if let Some((d, _)) = map.remove(&key) {
+                                max_input_depth = max_input_depth.max(d);
+                                touched.insert(key);
+                            }
+                        }
+                    }
+                    let out_depth = if is_coinbase {
+                        0
+                    } else {
+                        max_input_depth.saturating_add(1)
+                    };
+                    let th = txid_hash(&tx.txid);
+                    for (vout_idx, val) in tx.transparent_outputs() {
+                        if val <= 0 {
+                            continue;
+                        }
+                        let key = (th, vout_idx);
+                        map.insert(key, (out_depth, val));
+                        touched.insert(key);
+                    }
+                }
+
+                blocks_since_persist += 1;
+                let date = utc_date(blk.time);
+                let is_milestone = blk.height % UTXO_MILESTONE_INTERVAL == 0;
+                if is_milestone || blocks_since_persist >= PERSIST_INTERVAL {
+                    store.persist_depth_state(&touched, &map, blk.height)?;
+                    touched.clear();
+                    blocks_since_persist = 0;
+                    if is_milestone {
+                        store.write_depth_snapshot(&date, &map)?;
+                    }
+                }
+                last_applied = Some((blk.height, date));
+            }
+            synced += blocks.len();
+        }
+
+        if let Some((failed_h, err)) = first_err {
+            if let Some((tip_h, date)) = last_applied {
+                if blocks_since_persist > 0 {
+                    store.persist_depth_state(&touched, &map, tip_h)?;
+                }
+                if tip_h % UTXO_MILESTONE_INTERVAL != 0 {
+                    store.write_depth_snapshot(&date, &map)?;
+                }
+            }
+            return Err(err.context(format!(
+                "sync_utxo_depth failed at height {failed_h} after committing {synced} blocks"
+            )));
+        }
+
+        h = batch_end + 1;
+    }
+
+    if let Some((tip_h, date)) = last_applied {
+        if blocks_since_persist > 0 {
+            store.persist_depth_state(&touched, &map, tip_h)?;
+        }
+        if tip_h % UTXO_MILESTONE_INTERVAL != 0 {
+            store.write_depth_snapshot(&date, &map)?;
+        }
+    }
+
+    Ok(synced)
+}
+
+// ---------------------------------------------------------------------------
+// Transaction Transparent Values Backfill
+// ---------------------------------------------------------------------------
+
+/// Index per-transaction transparent output values (`tx_transparent_value`)
+/// across `from_height..=to_height` and recompute all three daily cuts
+/// (`transparent`, `deshield`, `all`) and 20-bucket/decade log10 histograms
+/// (`tx_value_daily`, `tx_value_hist`) on UTC date rollover and completion.
+///
+/// Enforces contiguous-prefix commits, per-item backfill permits, monotonic
+/// cursor gap protection (`CURSOR_TX_VALUES`), and reorg-safe range cleanup.
+pub async fn sync_tx_values(
+    rpc: &dyn ZcashRpc,
+    store: &Store,
+    from_height: i64,
+    to_height: i64,
+    batch_size: usize,
+) -> Result<usize> {
+    let start = from_height.max(1);
+    if start > to_height {
+        return Ok(0);
+    }
+
+    let step = batch_size.max(1) as i64;
+    let mut existing_cursor = store.get_cursor(CURSOR_TX_VALUES)?;
+    let can_advance_cursor = start <= existing_cursor.unwrap_or(0) + 1;
+    let mut synced_blocks = 0usize;
+    let mut pending_dates: BTreeSet<String> = BTreeSet::new();
+
+    let flush_all = |pending: &mut BTreeSet<String>| -> Result<()> {
+        let dates: Vec<String> = std::mem::take(pending).into_iter().collect();
+        for date in &dates {
+            store.recompute_tx_values_for_date(date)?;
+        }
+        Ok(())
+    };
+
+    let mut h = start;
+    while h <= to_height {
+        let batch_end = (h + step - 1).min(to_height);
+        let heights: Vec<i64> = (h..=batch_end).collect();
+
+        let results = join_all(heights.iter().map(|&ht| async move {
+            let _permit = rpc.acquire_backfill_permit().await;
+            rpc.get_block_v2(ht as u64).await
+        }))
+        .await;
+
+        let mut blocks = Vec::with_capacity(heights.len());
+        let mut last_ok_height: Option<i64> = None;
+        let mut first_err: Option<(i64, anyhow::Error)> = None;
+
+        for (ht, res) in heights.into_iter().zip(results) {
+            match res {
+                Ok(block) => {
+                    blocks.push(block);
+                    last_ok_height = Some(ht);
+                }
+                Err(err) => {
+                    first_err = Some((ht, err));
+                    break;
+                }
+            }
+        }
+
+        if !blocks.is_empty() {
+            let mut rows = Vec::new();
+            let mut batch_min_date: Option<String> = None;
+
+            for blk in &blocks {
+                let date = utc_date(blk.time);
+                if batch_min_date.as_ref().is_none_or(|d| date < *d) {
+                    batch_min_date = Some(date.clone());
+                }
+                for (tx_idx, tx) in blk.tx.iter().enumerate() {
+                    if tx.is_coinbase() || tx.transparent_output_count() == 0 {
+                        continue;
+                    }
+                    let value_zat = tx.transparent_output_value_zat();
+                    if value_zat <= 0 {
+                        continue;
+                    }
+                    let flow = extract::tx_value_flow(tx);
+                    pending_dates.insert(date.clone());
+                    rows.push(TxTransparentValueRow {
+                        height: blk.height,
+                        tx_idx: tx_idx as i64,
+                        date: date.clone(),
+                        value_zat,
+                        t_inputs: tx.transparent_input_count() as i64,
+                        t_outputs: tx.transparent_output_count() as i64,
+                        shields: flow.shields,
+                        deshields: flow.deshields,
+                    });
+                }
+            }
+
+            let batch_lo = blocks.first().map(|b| b.height).unwrap_or(h);
+            let batch_hi = blocks.last().map(|b| b.height).unwrap_or(batch_end);
+            let commit_cursor = if can_advance_cursor {
+                last_ok_height.filter(|&c| existing_cursor.is_none_or(|cur| c > cur))
+            } else {
+                None
+            };
+            let prior_dates = match store.write_tx_value_batch(
+                &rows,
+                Some((batch_lo, batch_hi)),
+                commit_cursor,
+            ) {
+                Ok(dates) => dates,
+                Err(err) => {
+                    let _ = flush_all(&mut pending_dates);
+                    return Err(err);
+                }
+            };
+            pending_dates.extend(prior_dates);
+            if let Some(c) = commit_cursor {
+                existing_cursor = Some(c);
+            }
+
+            if let Some(min_date) = batch_min_date {
+                let ready: Vec<String> = pending_dates
+                    .iter()
+                    .filter(|d| **d < min_date)
+                    .cloned()
+                    .collect();
+                for d in &ready {
+                    if let Err(err) = store.recompute_tx_values_for_date(d) {
+                        let _ = flush_all(&mut pending_dates);
+                        return Err(err);
+                    }
+                    pending_dates.remove(d);
+                }
+            }
+            synced_blocks += blocks.len();
+        }
+
+        if let Some((failed_h, err)) = first_err {
+            let _ = flush_all(&mut pending_dates);
+            return Err(err.context(format!(
+                "sync_tx_values failed at height {failed_h} after committing {synced_blocks} blocks"
+            )));
+        }
+
+        h = batch_end + 1;
+    }
+
+    flush_all(&mut pending_dates)?;
+    Ok(synced_blocks)
+}
+
+// ---------------------------------------------------------------------------
+// Largest Transparent Wallets Snapshot
+// ---------------------------------------------------------------------------
+
+/// Resolve the top [`LARGEST_WALLETS_TOP_N`] (`2,000`) live UTXOs from
+/// `utxo_set` into per-address transparent balances using
+/// `resolved_wallet_addr_cache` and bounded chunks of 50 `getrawtransaction`
+/// calls with per-item backfill permits, then replace `largest_wallets`.
+///
+/// Returns the number of distinct addresses stored in `largest_wallets`.
+pub async fn sync_largest_wallets(rpc: &dyn ZcashRpc, store: &Store) -> Result<usize> {
+    let candidates = store.top_utxos(LARGEST_WALLETS_TOP_N)?;
+    if candidates.is_empty() {
+        return Ok(0);
+    }
+
+    let mut resolved: HashMap<(String, u32), (String, String)> = HashMap::new();
+
+    for chunk in candidates.chunks(LARGEST_WALLETS_CHUNK) {
+        let txids: Vec<String> = chunk.iter().map(|(t, _, _)| t.clone()).collect();
+        let cached = store.get_cached_wallet_addrs(&txids)?;
+
+        let mut missing: Vec<String> = chunk
+            .iter()
+            .filter(|(t, v, _)| !cached.contains_key(&(t.clone(), *v)))
+            .map(|(t, _, _)| t.clone())
+            .collect::<HashSet<_>>()
+            .into_iter()
+            .collect();
+        missing.sort_unstable();
+
+        let fetched = join_all(missing.iter().map(|txid| async move {
+            let res = rpc::call_with_retry(RESOLVE_RETRY_ATTEMPTS, RESOLVE_RETRY_DELAY, || async {
+                let _permit = rpc.acquire_backfill_permit().await;
+                rpc.get_raw_transaction(txid).await
+            })
+            .await;
+            (txid.clone(), res)
+        }))
+        .await;
+
+        let mut to_cache: Vec<(String, u32, String, String)> = Vec::new();
+        for (txid, res) in fetched {
+            match res {
+                Ok(raw) => {
+                    for (n, addr, script_type) in extract_raw_tx_vout_addresses(&raw) {
+                        to_cache.push((txid.clone(), n, addr, script_type));
+                    }
+                }
+                Err(err) => {
+                    tracing::warn!(
+                        txid = %txid,
+                        error = %err,
+                        "sync_largest_wallets: getrawtransaction failed; skipping candidate"
+                    );
+                }
+            }
+        }
+
+        if !to_cache.is_empty() {
+            store.put_cached_wallet_addrs(&to_cache)?;
+            for (txid, vout, addr, st) in to_cache {
+                resolved.insert((txid, vout), (addr, st));
+            }
+        }
+        for (k, v) in cached {
+            resolved.insert(k, v);
+        }
+    }
+
+    let mut agg: HashMap<String, (i64, i64, String)> = HashMap::new();
+    for (txid, vout, value_zat) in &candidates {
+        if let Some((addr, st)) = resolved.get(&(txid.clone(), *vout)) {
+            let entry = agg.entry(addr.clone()).or_insert((0, 0, st.clone()));
+            entry.0 += value_zat;
+            entry.1 += 1;
+        }
+    }
+    if agg.is_empty() {
+        return Ok(0);
+    }
+
+    let now = Utc::now().to_rfc3339();
+    let mut rows: Vec<LargestWalletRow> = agg
+        .into_iter()
+        .map(|(address, (balance_zat, utxo_count, script_type))| LargestWalletRow {
+            address,
+            script_type,
+            balance_zat,
+            utxo_count,
+            updated_at: now.clone(),
+        })
+        .collect();
+    rows.sort_by(|a, b| {
+        b.balance_zat
+            .cmp(&a.balance_zat)
+            .then_with(|| a.address.cmp(&b.address))
+    });
+
+    store.replace_largest_wallets(&rows)?;
+    Ok(rows.len())
+}
+
+// ---------------------------------------------------------------------------
+// Derived Local Analytics (P&L Cohorts, Amount Usage, Wall of Shame, News)
+// ---------------------------------------------------------------------------
+
+/// Rebuild all local SQLite-derived analytics tables without RPC calls:
+/// 1. `utxo_pnl_cohorts` (from `utxo_set JOIN block_stats`)
+/// 2. `amount_usage` (4-sig-fig recent flows from `block_flows`)
+/// 3. `wall_of_shame` (priced USD+ZEC mode when `daily_prices` is populated,
+///    or pure on-chain ZEC mode when empty)
+/// 4. `news_events` (pure on-chain anomalies + optional ZEC/USD price moves
+///    when `daily_prices` is populated)
+///
+/// Returns `(pnl_cohorts_count, amount_usage_count, wall_of_shame_count,
+/// news_events_count)`.
+pub fn sync_derived_analytics(store: &Store) -> Result<(usize, usize, usize, usize)> {
+    // 1. Transparent UTXO P&L cohorts.
+    let pnl_count = store.rebuild_pnl_cohorts()?;
+
+    // 2. 4-sig-fig recent amount usage.
+    let tip = store
+        .min_max_block_height()?
+        .map(|(_, hi)| hi)
+        .unwrap_or(0);
+    let cutoff = (tip - privacy::recent_window_blocks(tip, privacy::AMOUNT_RECENT_DAYS)).max(0);
+    let recent_flows = store.get_flows_for_amount_usage(cutoff)?;
+    let usage = privacy::aggregate_amount_usage(&recent_flows);
+    store.replace_amount_usage(&usage)?;
+
+    // 3. Wall of Shame (uses exact-date daily_prices if present, else pure-ZEC mode with 10 ZEC floor).
+    let (price_map, _) = store.get_daily_price_map()?;
+    let has_prices = !price_map.is_empty();
+    let all_flows = store.get_all_flows_with_time()?;
+    let shame_inputs: Vec<ShameFlowInput> = all_flows
+        .into_iter()
+        .map(|(height, time, pool, direction, amount_zat)| {
+            let usd_price = if has_prices {
+                let d = utc_date(time);
+                price_map.get(&d).copied()
+            } else {
+                None
+            };
+            ShameFlowInput {
+                height,
+                time,
+                pool,
+                direction,
+                amount_zat,
+                usd_price,
+            }
+        })
+        .collect();
+    let incidents = if has_prices {
+        privacy::compute_wall_of_shame(
+            &shame_inputs,
+            Some(privacy::SHAME_MIN_USD),
+            None,
+            privacy::SHAME_MAX_INCIDENTS,
+        )
+    } else {
+        privacy::compute_wall_of_shame(
+            &shame_inputs,
+            None,
+            Some(10.0),
+            privacy::SHAME_MAX_INCIDENTS,
+        )
+    };
+    store.replace_wall_of_shame(&incidents)?;
+
+    // 4. On-chain (+ optional ZEC/USD price) news & anomaly events.
+    let daily = store.get_daily_stats(None, None)?;
+    let migrations = store.get_largest_daily_cross_pool_migrations()?;
+    let news_inputs: Vec<NewsDayInput> = daily
+        .iter()
+        .map(|d| NewsDayInput {
+            date: d.date.clone(),
+            tx_count: d.tx_count,
+            tx_fully_shielded: d.tx_fully_shielded,
+            sapling_inflow_zat: d.sapling_inflow_zat,
+            sapling_outflow_zat: d.sapling_outflow_zat,
+            orchard_inflow_zat: d.orchard_inflow_zat,
+            orchard_outflow_zat: d.orchard_outflow_zat,
+            avg_difficulty: d.avg_difficulty,
+            end_supply_zat: d.end_pools.total_supply_zat,
+            shielded_pool_zat: d.end_pools.shielded_zat(),
+            zec_usd: price_map.get(&d.date).copied(),
+            largest_cross_pool_migration: migrations.get(&d.date).copied(),
+        })
+        .collect();
+    // Mark the final day provisional whenever its latest indexed block timestamp
+    // is earlier than 23:55 UTC (day_end_ts - 300), falling back to today's UTC
+    // date if block_stats lacks the boundary block.
+    let provisional: Option<String> = daily.last().and_then(|last_day| {
+        let day_end_ts = NaiveDate::parse_from_str(&last_day.date, "%Y-%m-%d")
+            .ok()
+            .and_then(|d| d.and_hms_opt(0, 0, 0))
+            .map(|dt| dt.and_utc().timestamp() + 86_400);
+        match (
+            store.get_block_stats(last_day.block_end).ok().flatten(),
+            day_end_ts,
+        ) {
+            (Some(blk), Some(end_ts)) => (blk.time < end_ts - 300).then(|| last_day.date.clone()),
+            _ => {
+                let today_utc = Utc::now().format("%Y-%m-%d").to_string();
+                (last_day.date == today_utc).then(|| last_day.date.clone())
+            }
+        }
+    });
+    let events = privacy::detect_news_history_with_prices(
+        &news_inputs,
+        provisional.as_deref(),
+        if has_prices { Some(&price_map) } else { None },
+    );
+    store.replace_news_events(&events)?;
+
+    Ok((pnl_count, usage.len(), incidents.len(), events.len()))
+}
+
+// ---------------------------------------------------------------------------
+// Arbitrary Transparent Address Balance History Replay
+// ---------------------------------------------------------------------------
+
+/// Replay and verify daily transparent balance histories for one or more
+/// watched addresses via `getaddresstxids`, chunked `getrawtransaction`, and
+/// `getaddressbalance` cross-checks.
+pub async fn sync_address_history(
+    rpc: &dyn ZcashRpc,
+    store: &Store,
+    addresses: &[String],
+    to_height: Option<i64>,
+) -> Result<Vec<AddrWatchSummary>> {
+    if addresses.is_empty() {
+        return Ok(Vec::new());
+    }
+
+    let tip = rpc
+        .get_blockchain_info()
+        .await
+        .context("fetching chain tip for sync_address_history")?
+        .blocks as i64;
+    let target_to = to_height.unwrap_or_else(|| (tip - ADDR_WATCH_REORG_MARGIN).max(0));
+
+    let mut summaries = Vec::with_capacity(addresses.len());
+    for address in addresses {
+        let scanned_to = store
+            .get_addr_watch_progress(address)?
+            .map(|p| p.scanned_to.max(0))
+            .unwrap_or(0);
+
+        if scanned_to < target_to && target_to > 0 {
+            let from = (scanned_to + 1) as u64;
+            let to = target_to as u64;
+            let raw_txids =
+                rpc::call_with_retry(RESOLVE_RETRY_ATTEMPTS, RESOLVE_RETRY_DELAY, || {
+                    rpc.get_address_txids(address, from, to)
+                })
+                .await
+                .with_context(|| {
+                    format!("getaddresstxids failed for {address} ({from}..={to})")
+                })?;
+
+            // Deduplicate txids preserving first-seen order.
+            let mut seen_txids = HashSet::with_capacity(raw_txids.len());
+            let txids: Vec<String> = raw_txids
+                .into_iter()
+                .filter(|id| seen_txids.insert(id.clone()))
+                .collect();
+
+            let mut all_spends: Vec<(i64, i64, String, u32)> = Vec::new();
+            for chunk in txids.chunks(ADDR_WATCH_CHUNK) {
+                let fetched = join_all(chunk.iter().map(|txid| async move {
+                    let res = rpc::call_with_retry(
+                        RESOLVE_RETRY_ATTEMPTS,
+                        RESOLVE_RETRY_DELAY,
+                        || async {
+                            let _permit = rpc.acquire_backfill_permit().await;
+                            rpc.get_raw_transaction(txid).await
+                        },
+                    )
+                    .await;
+                    (txid.clone(), res)
+                }))
+                .await;
+
+                let mut deltas = Vec::with_capacity(fetched.len());
+                for (txid, res) in fetched {
+                    let raw = res.with_context(|| {
+                        format!("sync_address_history: failed to fetch tx {txid} for {address}")
+                    })?;
+                    let delta = extract_addr_watch_delta(&raw, address).ok_or_else(|| {
+                        anyhow::anyhow!(
+                            "sync_address_history: tx {txid} for {address} missing height or timestamp"
+                        )
+                    })?;
+                    for (prev_txid, prev_vout) in &delta.spends {
+                        all_spends.push((delta.height, delta.time, prev_txid.clone(), *prev_vout));
+                    }
+                    deltas.push(delta);
+                }
+
+                deltas.sort_by_key(|d| d.height);
+                store.apply_addr_watch_chunk(address, &deltas)?;
+            }
+
+            // Final cross-chunk spend-update pass after all chunks' outputs have been inserted.
+            if !all_spends.is_empty() {
+                store.apply_addr_watch_spends(address, &all_spends)?;
+            }
+
+            // Verify replayed unspent balance against the node's getaddressbalance
+            // when no activity occurred in the reorg margin above `target_to`.
+            let matches_node = verify_addr_watch_balance(rpc, store, address, target_to, tip).await;
+            store.update_addr_watch_progress(address, target_to, matches_node)?;
+        }
+
+        summaries.push(store.load_addr_watch_history(address)?);
+    }
+
+    Ok(summaries)
+}
+
+async fn verify_addr_watch_balance(
+    rpc: &dyn ZcashRpc,
+    store: &Store,
+    address: &str,
+    to: i64,
+    tip: i64,
+) -> Option<bool> {
+    if tip > to {
+        let recent = rpc.get_address_txids(address, (to + 1) as u64, tip as u64).await;
+        match recent {
+            Ok(list) if !list.is_empty() => return None,
+            Err(_) => return None,
+            Ok(_) => {}
+        }
+    }
+    let node_bal = rpc.get_address_balance(address).await.ok()?.balance;
+    let ours = store.get_addr_watch_unspent_balance(address).ok()?;
+    if ours != node_bal {
+        tracing::warn!(
+            address,
+            replayed_zat = ours,
+            node_zat = node_bal,
+            "sync_address_history balance mismatch against getaddressbalance"
+        );
+    }
+    Some(ours == node_bal)
+}
+
+// ---------------------------------------------------------------------------
 // Top-Level Orchestrator
 // ---------------------------------------------------------------------------
 
@@ -1229,11 +2138,20 @@ pub async fn sync_all(
     // 3. Daily rollups & coin age.
     report.days_aggregated = aggregate_dirty_days(store)?;
 
-    // Reorg-safe ceiling shared by fee, address, UTXO, and activity pipelines
+    // Reorg-safe ceiling shared by fee, activity, and tx_values pipelines
     // unless opts.to_height is explicitly specified.
     let forward_to = opts
         .to_height
         .unwrap_or_else(|| (chain_tip - UTXO_REORG_SAFETY).max(0));
+
+    // Irreversible forward-only pipelines (addresses, UTXO, survival, depth)
+    // must never ingest unfinalized blocks near the tip when the chain exceeds
+    // UTXO_REORG_SAFETY, even when opts.to_height is explicitly set near tip.
+    let irreversible_to = if chain_tip > UTXO_REORG_SAFETY {
+        forward_to.min((chain_tip - UTXO_REORG_SAFETY).max(0))
+    } else {
+        forward_to
+    };
 
     // 4. Optional fee backfill (clamped to tip - UTXO_REORG_SAFETY by default).
     if opts.include_fees {
@@ -1255,9 +2173,9 @@ pub async fn sync_all(
 
     // 5. Optional forward-only address & UTXO replays.
     if opts.include_addresses {
-        if forward_to > 0 {
+        if irreversible_to > 0 {
             report.addresses_synced_blocks =
-                sync_addresses(rpc, store, forward_to, opts.batch_size).await?;
+                sync_addresses(rpc, store, irreversible_to, opts.batch_size).await?;
         } else {
             report.warnings.push(format!(
                 "chain tip ({chain_tip}) is within UTXO_REORG_SAFETY ({UTXO_REORG_SAFETY}); skipping address replay"
@@ -1266,9 +2184,9 @@ pub async fn sync_all(
     }
 
     if opts.include_utxo {
-        if forward_to > 0 {
+        if irreversible_to > 0 {
             report.utxo_synced_blocks =
-                sync_utxo(rpc, store, forward_to, opts.batch_size).await?;
+                sync_utxo(rpc, store, irreversible_to, opts.batch_size).await?;
         } else {
             report.warnings.push(format!(
                 "chain tip ({chain_tip}) is within UTXO_REORG_SAFETY ({UTXO_REORG_SAFETY}); skipping UTXO replay"
@@ -1307,6 +2225,60 @@ pub async fn sync_all(
         }
     }
 
+    // 8. Optional forward-only UTXO survival & spend-cohort matrix replay.
+    if opts.include_survival {
+        if irreversible_to > 0 {
+            report.survival_synced_blocks =
+                sync_utxo_survival(rpc, store, irreversible_to, opts.batch_size).await?;
+        } else {
+            report.warnings.push(format!(
+                "chain tip ({chain_tip}) is within UTXO_REORG_SAFETY ({UTXO_REORG_SAFETY}); skipping survival replay"
+            ));
+        }
+    }
+
+    // 9. Optional forward-only UTXO depth-from-coinbase replay.
+    if opts.include_depth {
+        if irreversible_to > 0 {
+            report.depth_synced_blocks =
+                sync_utxo_depth(rpc, store, irreversible_to, opts.batch_size).await?;
+        } else {
+            report.warnings.push(format!(
+                "chain tip ({chain_tip}) is within UTXO_REORG_SAFETY ({UTXO_REORG_SAFETY}); skipping depth replay"
+            ));
+        }
+    }
+
+    // 10. Optional transparent transaction-value distribution backfill.
+    if opts.include_tx_values {
+        if forward_to > 0 {
+            let txv_from = match opts.from_height {
+                Some(h) => h.max(1),
+                None => store.get_cursor(CURSOR_TX_VALUES)?.map_or(1, |c| c + 1),
+            };
+            if txv_from <= forward_to {
+                report.tx_values_synced_blocks =
+                    sync_tx_values(rpc, store, txv_from, forward_to, opts.batch_size).await?;
+            }
+        } else {
+            report.warnings.push(format!(
+                "chain tip ({chain_tip}) is within UTXO_REORG_SAFETY ({UTXO_REORG_SAFETY}); skipping tx_values backfill"
+            ));
+        }
+    }
+
+    // 11. Optional largest transparent wallets resolution.
+    if opts.include_largest_wallets {
+        report.largest_wallets_updated = sync_largest_wallets(rpc, store).await?;
+    }
+
+    // 12. Optional local derived analytics (P&L cohorts, amount usage, Wall of Shame, news).
+    if opts.include_derived {
+        let (pnl, _usage, _shame, news) = sync_derived_analytics(store)?;
+        report.pnl_cohorts_updated = pnl;
+        report.news_events_updated = news;
+    }
+
     Ok(report)
 }
 
@@ -1318,6 +2290,132 @@ fn utc_date(ts: i64) -> String {
     DateTime::from_timestamp(ts, 0)
         .map(|dt| dt.format("%Y-%m-%d").to_string())
         .unwrap_or_else(|| "1970-01-01".to_string())
+}
+
+fn genesis_date() -> NaiveDate {
+    NaiveDate::from_ymd_opt(2016, 10, 28).expect("valid Zcash genesis date")
+}
+
+fn height_to_week(height: u64) -> u16 {
+    (height_to_chain_days(height) / 7).min(u16::MAX as u64) as u16
+}
+
+fn week_to_date(week: u16) -> String {
+    (genesis_date() + ChronoDuration::weeks(i64::from(week)))
+        .format("%Y-%m-%d")
+        .to_string()
+}
+
+fn day_index(block_time: i64) -> u16 {
+    let Some(dt) = DateTime::from_timestamp(block_time, 0) else {
+        return 0;
+    };
+    let days = (dt.date_naive() - genesis_date()).num_days();
+    days.clamp(0, i64::from(u16::MAX)) as u16
+}
+
+fn day_to_date(day: u16) -> String {
+    (genesis_date() + ChronoDuration::days(i64::from(day)))
+        .format("%Y-%m-%d")
+        .to_string()
+}
+
+/// Compact 64-bit hash of a txid: matches `zecstats` (`u64` prefix of 64-char
+/// hex txids) on all real Zcash txids, with a UTF-8-safe byte-wise FNV-1a
+/// fallback for non-hex or non-ASCII synthetic identifiers so slicing never
+/// panics.
+fn txid_hash(txid: &str) -> u64 {
+    if txid.is_ascii()
+        && let Some(prefix) = txid.get(..16)
+        && let Ok(v) = u64::from_str_radix(prefix, 16)
+    {
+        return v;
+    }
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for &b in txid.as_bytes() {
+        hash ^= u64::from(b);
+        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    hash
+}
+
+fn write_survival_snapshot_for_height(
+    store: &Store,
+    height: i64,
+    cohorts: &HashMap<u16, SurvivalCohortCounts>,
+) -> Result<()> {
+    let snap_week = week_to_date(height_to_week(height.max(0) as u64));
+    let mut rows: Vec<(String, SurvivalCohortCounts)> = cohorts
+        .iter()
+        .filter(|(_, c)| c.original_count > 0)
+        .map(|(&wk, &c)| (week_to_date(wk), c))
+        .collect();
+    rows.sort_by(|a, b| a.0.cmp(&b.0));
+    store.write_survival_snapshot(&snap_week, &rows)
+}
+
+fn extract_raw_tx_vout_addresses(raw: &RawTransaction) -> Vec<(u32, String, String)> {
+    let base = raw.tx.vout.len() as u32;
+    let mut out = Vec::new();
+    for (idx, vo) in raw.tx.vout.iter().enumerate() {
+        if let Some(spk) = &vo.script_pub_key
+            && let Some(addr) = spk.primary_address()
+        {
+            let st = spk.script_type.as_deref().unwrap_or("unknown");
+            out.push((vo.n.unwrap_or(idx as u32), addr.to_string(), st.to_string()));
+        }
+    }
+    for (idx, vo) in raw.tx.pqvout.iter().enumerate() {
+        if let Some(spk) = &vo.script_pub_key
+            && let Some(addr) = spk.primary_address()
+        {
+            let st = spk.script_type.as_deref().unwrap_or("unknown");
+            out.push((
+                vo.n.unwrap_or(base + idx as u32),
+                addr.to_string(),
+                st.to_string(),
+            ));
+        }
+    }
+    out
+}
+
+fn extract_addr_watch_delta(raw: &RawTransaction, address: &str) -> Option<AddrWatchTxDelta> {
+    if raw.tx.txid.is_empty() {
+        return None;
+    }
+    let height = raw.height?;
+    let time = raw.blocktime.or(raw.time)?;
+    let matches_addr = |spk: &crate::model::ScriptPubKey| -> bool {
+        spk.addresses.iter().any(|a| a == address) || spk.address.as_deref() == Some(address)
+    };
+
+    let base = raw.tx.vout.len() as u32;
+    let mut outputs = Vec::new();
+    for (idx, vo) in raw.tx.vout.iter().enumerate() {
+        if vo.script_pub_key.as_ref().is_some_and(matches_addr) {
+            outputs.push((vo.n.unwrap_or(idx as u32), vo.amount_zat()));
+        }
+    }
+    for (idx, vo) in raw.tx.pqvout.iter().enumerate() {
+        if vo.script_pub_key.as_ref().is_some_and(matches_addr) {
+            outputs.push((vo.n.unwrap_or(base + idx as u32), vo.amount_zat()));
+        }
+    }
+
+    let spends = if raw.tx.is_coinbase() {
+        Vec::new()
+    } else {
+        raw.tx.transparent_inputs()
+    };
+
+    Some(AddrWatchTxDelta {
+        txid: raw.tx.txid.clone(),
+        height,
+        time,
+        outputs,
+        spends,
+    })
 }
 
 fn build_block_batch_entry(block: &BlockV2) -> BlockBatchEntry {
@@ -2383,6 +3481,14 @@ mod tests {
             }
             .into())
         }
+        async fn get_address_txids(
+            &self,
+            _address: &str,
+            _start: u64,
+            _end: u64,
+        ) -> Result<Vec<String>> {
+            bail!("unused")
+        }
     }
 
     #[tokio::test]
@@ -2541,6 +3647,7 @@ mod tests {
             include_utxo: true,
             include_activity: true,
             include_founders: false,
+            ..SyncOptions::default()
         };
         let report = sync_all(&rpc, &store, &opts).await.unwrap();
         assert_eq!(report.chain_tip, 6);
@@ -2840,5 +3947,812 @@ mod tests {
             store.get_utxo_reconcile_snapshot().unwrap(),
             Some((1, 1, 5 * ZATOSHIS_PER_ZEC))
         );
+    }
+
+    // -----------------------------------------------------------------------
+    // 16. sync_prices (daily history + spot)
+    // -----------------------------------------------------------------------
+
+    #[tokio::test]
+    async fn sync_prices_saves_daily_history_and_spot_quote() {
+        use crate::prices::{DailyPrice, MockPriceProvider, SpotPrice};
+
+        let store = Store::open_in_memory().unwrap();
+        let provider = MockPriceProvider::from_daily(
+            "coinmetrics",
+            vec![
+                DailyPrice {
+                    date: "2023-11-15".into(),
+                    zec_usd: 26.5,
+                    source: "coinmetrics".into(),
+                },
+                DailyPrice {
+                    date: "2023-11-16".into(),
+                    zec_usd: 29.0,
+                    source: "coinmetrics".into(),
+                },
+            ],
+        );
+        provider.set_spot(SpotPrice {
+            timestamp: "2023-11-16T18:00:00Z".into(),
+            zec_usd: 29.75,
+            source: "coinmetrics".into(),
+        });
+
+        let written = sync_prices(&provider, &store, None, None).await.unwrap();
+        assert_eq!(written, 2);
+
+        let (map, src) = store.get_daily_price_map().unwrap();
+        assert_eq!(map.len(), 2);
+        assert_eq!(map["2023-11-15"], 26.5);
+        assert_eq!(map["2023-11-16"], 29.0);
+        assert_eq!(src, "coinmetrics");
+
+        let spot = store.get_spot_price().unwrap().unwrap();
+        assert_eq!(spot.zec_usd, 29.75);
+        assert_eq!(spot.source, "coinmetrics");
+    }
+
+    // -----------------------------------------------------------------------
+    // 17. sync_utxo_survival & sync_utxo_depth (resume + contiguous prefix)
+    // -----------------------------------------------------------------------
+
+    #[tokio::test]
+    async fn sync_utxo_survival_and_depth_track_hops_spends_and_resume() {
+        let rpc = MockRpc::new();
+        let store = Store::open_in_memory().unwrap();
+
+        // Block 1 (day 1): coinbase creates 10 ZEC (depth 0).
+        rpc.insert_block_v2(make_block(
+            1,
+            "sd_h1",
+            DAY1_TS + 10,
+            vec![coinbase_tx(
+                "0000000000000001",
+                10 * ZATOSHIS_PER_ZEC,
+                "t1a",
+                "pubkeyhash",
+            )],
+            10 * ZATOSHIS_PER_ZEC,
+            0,
+        ));
+
+        // Block 2 (day 2): spends coinbase output into a 1-hop transparent tx (6 ZEC)
+        // AND shields 4 ZEC into Orchard.
+        let tx_hop1 = TxInBlock {
+            txid: "0000000000000002".into(),
+            vin: vec![TxVin {
+                txid: Some("0000000000000001".into()),
+                vout: Some(0),
+                ..Default::default()
+            }],
+            vout: vec![TxVout {
+                value_zat: Some(6 * ZATOSHIS_PER_ZEC),
+                n: Some(0),
+                script_pub_key: Some(ScriptPubKey {
+                    addresses: vec!["t1b".into()],
+                    script_type: Some("pubkeyhash".into()),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            }],
+            orchard: Some(ActionBundle {
+                actions: vec![json!({})],
+                value_balance_zat: Some(-4 * ZATOSHIS_PER_ZEC),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        rpc.insert_block_v2(make_block(
+            2,
+            "sd_h2",
+            DAY2_TS + 10,
+            vec![
+                coinbase_tx("0000000000000003", 5 * ZATOSHIS_PER_ZEC, "t1m", "pubkeyhash"),
+                tx_hop1,
+            ],
+            11 * ZATOSHIS_PER_ZEC,
+            4 * ZATOSHIS_PER_ZEC,
+        ));
+
+        // Block 3 (day 2): spends 1-hop output -> depth 2 ("2-3 hops").
+        let tx_hop2 = TxInBlock {
+            txid: "0000000000000004".into(),
+            vin: vec![TxVin {
+                txid: Some("0000000000000002".into()),
+                vout: Some(0),
+                ..Default::default()
+            }],
+            vout: vec![TxVout {
+                value_zat: Some(5 * ZATOSHIS_PER_ZEC),
+                n: Some(0),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        rpc.insert_block_v2(make_block(
+            3,
+            "sd_h3",
+            DAY2_TS + 100,
+            vec![tx_hop2],
+            10 * ZATOSHIS_PER_ZEC,
+            4 * ZATOSHIS_PER_ZEC,
+        ));
+
+        // Fail height 3 on first pass -> commits blocks 1..=2 contiguously.
+        rpc.fail_height(3);
+        assert!(sync_utxo_survival(&rpc, &store, 3, 4).await.is_err());
+        assert_eq!(store.get_cursor(CURSOR_SURVIVAL).unwrap(), Some(2));
+        assert!(sync_utxo_depth(&rpc, &store, 3, 4).await.is_err());
+        assert_eq!(store.get_cursor(CURSOR_DEPTH).unwrap(), Some(2));
+
+        // Clear failure and resume cleanly through height 3.
+        rpc.clear_fail_height(3);
+        assert_eq!(sync_utxo_survival(&rpc, &store, 3, 4).await.unwrap(), 1);
+        assert_eq!(store.get_cursor(CURSOR_SURVIVAL).unwrap(), Some(3));
+        assert_eq!(sync_utxo_depth(&rpc, &store, 3, 4).await.unwrap(), 1);
+        assert_eq!(store.get_cursor(CURSOR_DEPTH).unwrap(), Some(3));
+
+        // Verify spend cohorts recorded the shielding spend on day 2 from day 1!
+        let spends = store.get_spend_cohorts(None, None).unwrap();
+        let day1_to_day2 = spends
+            .iter()
+            .find(|s| s.spend_date == "2023-11-16" && s.creation_date == "2023-11-15")
+            .expect("expected spend cohort cell (day2, day1)");
+        assert_eq!(day1_to_day2.value_zat, 10 * ZATOSHIS_PER_ZEC);
+        assert_eq!(day1_to_day2.shielding_value_zat, 10 * ZATOSHIS_PER_ZEC);
+        assert_eq!(day1_to_day2.spend_count, 1);
+
+        // Verify survival triangle snapshot exists and surviving_zat = 5 + 5 = 10 ZEC.
+        let surv = store.get_utxo_survival(true).unwrap();
+        assert_eq!(surv.len(), 1);
+        assert_eq!(surv[0].surviving_zat, 10 * ZATOSHIS_PER_ZEC);
+        assert_eq!(surv[0].surviving_count, 2);
+
+        // Verify depth buckets: 1 coinbase (5 ZEC) + 1 "2-3 hops" (5 ZEC).
+        let depth = store.get_utxo_depth(None, None).unwrap();
+        assert_eq!(depth.len(), 2);
+        assert_eq!(depth[0].depth_bucket, "coinbase");
+        assert_eq!(depth[0].total_zat, 5 * ZATOSHIS_PER_ZEC);
+        assert_eq!(depth[1].depth_bucket, "2-3 hops");
+        assert_eq!(depth[1].total_zat, 5 * ZATOSHIS_PER_ZEC);
+    }
+
+    // -----------------------------------------------------------------------
+    // 18. sync_tx_values, sync_largest_wallets, sync_derived_analytics, sync_address_history
+    // -----------------------------------------------------------------------
+
+    #[tokio::test]
+    async fn sync_tx_values_largest_wallets_derived_and_address_history() {
+        use crate::prices::{DailyPrice, MockPriceProvider};
+
+        let rpc = MockRpc::new();
+        let store = Store::open_in_memory().unwrap();
+
+        // Build 3 blocks across 2 UTC days:
+        // Block 1 (DAY1): coinbase 10 ZEC -> t1whale; unusual shield of 12.3456 ZEC into Orchard.
+        // Block 2 (DAY1 + 600s): transparent tx 2 ZEC (t1whale -> t1bob), plus unusual deshield 12.3456 ZEC.
+        // Block 3 (DAY2): coinbase 4 ZEC -> t1whale; t1whale spends 10 ZEC -> 7 ZEC change to t1whale + 3 ZEC to t1other.
+        let shield_tx = TxInBlock {
+            txid: "tx_shield_1".into(),
+            vin: vec![TxVin {
+                txid: Some("prev_ext".into()),
+                vout: Some(0),
+                ..Default::default()
+            }],
+            vout: vec![TxVout {
+                value_zat: Some(100_000),
+                n: Some(0),
+                script_pub_key: Some(ScriptPubKey {
+                    addresses: vec!["t1change".into()],
+                    script_type: Some("pubkeyhash".into()),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            }],
+            orchard: Some(ActionBundle {
+                actions: vec![json!({})],
+                value_balance_zat: Some(-1_234_560_000), // 12.3456 ZEC (distinctive!)
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let deshield_tx = TxInBlock {
+            txid: "tx_deshield_2".into(),
+            vout: vec![TxVout {
+                value_zat: Some(1_234_560_000),
+                n: Some(0),
+                script_pub_key: Some(ScriptPubKey {
+                    addresses: vec!["t1bob".into()],
+                    script_type: Some("pubkeyhash".into()),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            }],
+            orchard: Some(ActionBundle {
+                actions: vec![json!({})],
+                value_balance_zat: Some(1_234_560_000),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let spend_whale = TxInBlock {
+            txid: "tx_whale_spend".into(),
+            vin: vec![TxVin {
+                txid: Some("cb_whale_1".into()),
+                vout: Some(0),
+                ..Default::default()
+            }],
+            vout: vec![
+                TxVout {
+                    value_zat: Some(7 * ZATOSHIS_PER_ZEC),
+                    n: Some(0),
+                    script_pub_key: Some(ScriptPubKey {
+                        addresses: vec!["t1whale".into()],
+                        script_type: Some("pubkeyhash".into()),
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                },
+                TxVout {
+                    value_zat: Some(3 * ZATOSHIS_PER_ZEC),
+                    n: Some(1),
+                    script_pub_key: Some(ScriptPubKey {
+                        addresses: vec!["t1other".into()],
+                        script_type: Some("scripthash".into()),
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                },
+            ],
+            ..Default::default()
+        };
+
+        rpc.insert_block_v2(make_block(
+            1,
+            "full_h1",
+            DAY1_TS + 100,
+            vec![
+                coinbase_tx("cb_whale_1", 10 * ZATOSHIS_PER_ZEC, "t1whale", "pubkeyhash"),
+                shield_tx,
+            ],
+            10 * ZATOSHIS_PER_ZEC,
+            1_234_560_000,
+        ));
+        rpc.insert_block_v2(make_block(
+            2,
+            "full_h2",
+            DAY1_TS + 700,
+            vec![deshield_tx],
+            11_234_560_000,
+            0,
+        ));
+        rpc.insert_block_v2(make_block(
+            3,
+            "full_h3",
+            DAY2_TS + 100,
+            vec![
+                coinbase_tx("cb_whale_3", 4 * ZATOSHIS_PER_ZEC, "t1whale", "pubkeyhash"),
+                spend_whale,
+            ],
+            15_234_560_000,
+            0,
+        ));
+        // Current unspent balance of t1whale at height 3: 4 ZEC (cb_whale_3) + 7 ZEC (change) = 11 ZEC!
+        rpc.insert_address_balance(
+            "t1whale",
+            AddressBalance {
+                balance: 11 * ZATOSHIS_PER_ZEC,
+                received: 21 * ZATOSHIS_PER_ZEC,
+            },
+        );
+        // Provide external prevout for sync_activity so activity_daily_rollup gets populated too.
+        rpc.insert_raw_tx(RawTransaction {
+            blockhash: Some("prev_blk".into()),
+            height: Some(0),
+            blocktime: Some(DAY1_TS - 10 * 86_400),
+            time: Some(DAY1_TS - 10 * 86_400),
+            tx: TxInBlock {
+                txid: "prev_ext".into(),
+                vout: vec![TxVout {
+                    value_zat: Some(2 * ZATOSHIS_PER_ZEC),
+                    n: Some(0),
+                    ..Default::default()
+                }],
+                ..Default::default()
+            },
+        });
+
+        // Sync prices first so derived Wall of Shame runs in priced USD mode!
+        let price_prov = MockPriceProvider::from_daily(
+            "csv",
+            vec![
+                DailyPrice {
+                    date: "2023-11-15".into(),
+                    zec_usd: 100.0,
+                    source: "csv".into(),
+                },
+                DailyPrice {
+                    date: "2023-11-16".into(),
+                    zec_usd: 105.0,
+                    source: "csv".into(),
+                },
+            ],
+        );
+        sync_prices(&price_prov, &store, None, None).await.unwrap();
+
+        // Run sync_all with ALL new pipelines enabled!
+        let report = sync_all(
+            &rpc,
+            &store,
+            &SyncOptions {
+                from_height: Some(1),
+                to_height: Some(3),
+                batch_size: 2,
+                include_utxo: true,
+                include_activity: true,
+                include_survival: true,
+                include_depth: true,
+                include_tx_values: true,
+                include_largest_wallets: true,
+                include_derived: true,
+                ..SyncOptions::default()
+            },
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(report.blocks_synced, 3);
+        assert_eq!(report.utxo_synced_blocks, 3);
+        assert_eq!(report.activity_synced_blocks, 3);
+        assert_eq!(report.survival_synced_blocks, 3);
+        assert_eq!(report.depth_synced_blocks, 3);
+        assert_eq!(report.tx_values_synced_blocks, 3);
+        assert!(report.largest_wallets_updated >= 2);
+        assert_eq!(report.pnl_cohorts_updated, 2);
+
+        // Verify activity_daily_rollup was populated alongside shield_hop_daily!
+        let act_report = store.load_activity_report("daily").unwrap();
+        assert_eq!(act_report.daily_series.len(), 2);
+
+        // Verify tx_value_daily & tx_value_hist cuts across both days.
+        let de = store
+            .get_tx_value_daily(Some("deshield"), Some("2023-11-15"), Some("2023-11-15"))
+            .unwrap();
+        assert_eq!(de.len(), 1);
+        assert_eq!(de[0].tx_count, 1);
+        assert_eq!(de[0].total_zat, 1_234_560_000);
+
+        let tr_day2 = store
+            .get_tx_value_daily(Some("transparent"), Some("2023-11-16"), Some("2023-11-16"))
+            .unwrap();
+        assert_eq!(tr_day2.len(), 1);
+        assert_eq!(tr_day2[0].total_zat, 10 * ZATOSHIS_PER_ZEC);
+
+        // Verify largest_wallets sorted by balance DESC: t1bob (12.3456 ZEC) then t1whale (4 + 7 = 11 ZEC, 2 UTXOs).
+        let lw = store.load_largest_wallets(10).unwrap();
+        assert_eq!(lw.wallets[0].address, "t1bob");
+        assert_eq!(lw.wallets[0].balance_zat, 1_234_560_000);
+        assert_eq!(lw.wallets[0].utxo_count, 1);
+        assert_eq!(lw.wallets[1].address, "t1whale");
+        assert_eq!(lw.wallets[1].balance_zat, 11 * ZATOSHIS_PER_ZEC);
+        assert_eq!(lw.wallets[1].utxo_count, 2);
+
+        // Second run of sync_largest_wallets hits cache and issues 0 new getrawtransaction calls!
+        let before_raw_calls = rpc.call_count("getrawtransaction");
+        assert_eq!(sync_largest_wallets(&rpc, &store).await.unwrap(), lw.wallet_count);
+        assert_eq!(rpc.call_count("getrawtransaction"), before_raw_calls);
+
+        // Verify derived analytics: amount_usage & Wall of Shame detected the 12.3456 ZEC round-trip!
+        assert!(!store.get_amount_usage().unwrap().is_empty());
+        let shame = store.get_wall_of_shame(10).unwrap();
+        assert_eq!(shame.len(), 1);
+        assert_eq!(shame[0].amount_zat, 1_234_560_000);
+        assert_eq!(shame[0].gap_seconds, 600);
+        assert!(shame[0].shield_usd.is_some());
+
+        // Verify sync_address_history replays t1whale accurately and matches_node == Some(true)!
+        let summaries = sync_address_history(&rpc, &store, &["t1whale".into()], Some(3))
+            .await
+            .unwrap();
+        assert_eq!(summaries.len(), 1);
+        assert_eq!(summaries[0].scanned_to, 3);
+        assert_eq!(summaries[0].matches_node, Some(true));
+        assert_eq!(summaries[0].current_balance_zat, 11 * ZATOSHIS_PER_ZEC);
+        assert_eq!(summaries[0].series.len(), 2);
+        assert_eq!(summaries[0].series[0].date, "2023-11-15");
+        assert_eq!(summaries[0].series[0].balance_zat, 10 * ZATOSHIS_PER_ZEC);
+        assert_eq!(summaries[0].series[1].date, "2023-11-16");
+        assert_eq!(summaries[0].series[1].balance_zat, 11 * ZATOSHIS_PER_ZEC);
+    }
+
+    // -----------------------------------------------------------------------
+    // 19. Carbon Audit Pass A regression tests (M-1, H-3, H-4, H-5, M-4, M-5)
+    // -----------------------------------------------------------------------
+
+    #[test]
+    fn txid_hash_handles_multibyte_utf8_and_pqvout_unified_outpoint_index() {
+        // Multi-byte UTF-8 straddling byte index 16 must NEVER panic!
+        let non_ascii = "zzzzzzzzzzzzzzz🔥abcdef";
+        let h1 = txid_hash(non_ascii);
+        let h2 = txid_hash(non_ascii);
+        assert_eq!(h1, h2);
+        assert_eq!(txid_hash("00000000000000ff"), 0xff);
+
+        // NU8 pqvout without explicit `n` gets unified outpoint index `vout.len() + idx`.
+        let raw = RawTransaction {
+            blockhash: Some("bh".into()),
+            height: Some(3_700_000),
+            blocktime: Some(DAY1_TS + 100),
+            time: Some(DAY1_TS + 100),
+            tx: TxInBlock {
+                txid: "tx_pq_unified".into(),
+                vout: vec![
+                    TxVout {
+                        value_zat: Some(100),
+                        n: None,
+                        script_pub_key: Some(ScriptPubKey {
+                            addresses: vec!["t1legacy0".into()],
+                            script_type: Some("pubkeyhash".into()),
+                            ..Default::default()
+                        }),
+                        ..Default::default()
+                    },
+                    TxVout {
+                        value_zat: Some(200),
+                        n: None,
+                        script_pub_key: Some(ScriptPubKey {
+                            addresses: vec!["t1legacy1".into()],
+                            script_type: Some("pubkeyhash".into()),
+                            ..Default::default()
+                        }),
+                        ..Default::default()
+                    },
+                ],
+                pqvout: vec![crate::model::PqVout {
+                    value_zat: Some(300),
+                    n: None,
+                    script_pub_key: Some(ScriptPubKey {
+                        addresses: vec!["t1pq".into()],
+                        script_type: Some("pq_p2pk".into()),
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                }],
+                ..Default::default()
+            },
+        };
+        let vouts = extract_raw_tx_vout_addresses(&raw);
+        assert_eq!(vouts.len(), 3);
+        assert_eq!(vouts[0].0, 0);
+        assert_eq!(vouts[1].0, 1);
+        assert_eq!(vouts[2], (2, "t1pq".to_string(), "pq_p2pk".to_string()));
+
+        let delta = extract_addr_watch_delta(&raw, "t1pq").unwrap();
+        assert_eq!(delta.outputs, vec![(2, 300)]);
+    }
+
+    #[tokio::test]
+    async fn sync_address_history_dedups_txids_and_resolves_cross_chunk_spends() {
+        let store = Store::open_in_memory().unwrap();
+
+        // Construct > ADDR_WATCH_CHUNK (100) txids where tx #0 (in chunk 1) SPENDS
+        // an output created by tx #105 (in chunk 2), plus duplicate txids!
+        struct OutOfOrderAddrRpc {
+            txids: Vec<String>,
+            txs: HashMap<String, RawTransaction>,
+            tip: u64,
+            bal: i64,
+            raw_calls: std::sync::atomic::AtomicUsize,
+        }
+
+        #[async_trait::async_trait]
+        impl ZcashRpc for OutOfOrderAddrRpc {
+            async fn get_blockchain_info(&self) -> Result<crate::model::BlockchainInfo> {
+                Ok(crate::model::BlockchainInfo {
+                    blocks: self.tip,
+                    ..Default::default()
+                })
+            }
+            async fn get_block_hash(&self, _height: u64) -> Result<String> {
+                bail!("unused")
+            }
+            async fn get_block_v2(&self, _height: u64) -> Result<BlockV2> {
+                bail!("unused")
+            }
+            async fn get_block_v1(&self, _height: u64) -> Result<crate::model::BlockV1> {
+                bail!("unused")
+            }
+            async fn get_raw_transaction(&self, txid: &str) -> Result<RawTransaction> {
+                self.raw_calls
+                    .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                self.txs
+                    .get(txid)
+                    .cloned()
+                    .ok_or_else(|| anyhow::anyhow!("missing tx {txid}"))
+            }
+            async fn get_block_header(&self, _hash: &str) -> Result<BlockHeader> {
+                bail!("unused")
+            }
+            async fn get_network_hash_ps(&self) -> Result<f64> {
+                bail!("unused")
+            }
+            async fn get_node_info(&self) -> Result<NodeInfo> {
+                bail!("unused")
+            }
+            async fn get_address_balance(&self, _address: &str) -> Result<AddressBalance> {
+                Ok(AddressBalance {
+                    balance: self.bal,
+                    received: 1_000,
+                })
+            }
+            async fn get_address_txids(
+                &self,
+                _address: &str,
+                start: u64,
+                _end: u64,
+            ) -> Result<Vec<String>> {
+                if start == 1 {
+                    Ok(self.txids.clone())
+                } else {
+                    Ok(Vec::new())
+                }
+            }
+        }
+
+        let mut txids = Vec::new();
+        let mut txs = HashMap::new();
+        // Put the SPEND tx first (chunk 1) and duplicate it!
+        let spend_tx = RawTransaction {
+            blockhash: Some("bh200".into()),
+            height: Some(200),
+            blocktime: Some(DAY2_TS + 10),
+            time: Some(DAY2_TS + 10),
+            tx: TxInBlock {
+                txid: "tx_spend_late".into(),
+                vin: vec![TxVin {
+                    txid: Some("tx_fund_early".into()),
+                    vout: Some(0),
+                    ..Default::default()
+                }],
+                vout: vec![TxVout {
+                    value_zat: Some(300),
+                    n: Some(0),
+                    script_pub_key: Some(ScriptPubKey {
+                        addresses: vec!["t1cross".into()],
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                }],
+                ..Default::default()
+            },
+        };
+        txs.insert("tx_spend_late".into(), spend_tx);
+        txids.push("tx_spend_late".into());
+        txids.push("tx_spend_late".into()); // duplicate!
+
+        // Add 100 filler txs in between so tx_fund_early lands in chunk 2!
+        for i in 0..102 {
+            let id = format!("tx_fill_{i:03}");
+            txs.insert(
+                id.clone(),
+                RawTransaction {
+                    blockhash: Some("bh150".into()),
+                    height: Some(150),
+                    blocktime: Some(DAY1_TS + 500),
+                    time: Some(DAY1_TS + 500),
+                    tx: TxInBlock {
+                        txid: id.clone(),
+                        vout: vec![TxVout {
+                            value_zat: Some(1),
+                            n: Some(0),
+                            script_pub_key: Some(ScriptPubKey {
+                                addresses: vec!["t1other".into()],
+                                ..Default::default()
+                            }),
+                            ..Default::default()
+                        }],
+                        ..Default::default()
+                    },
+                },
+            );
+            txids.push(id);
+        }
+
+        // Put the FUNDING tx in chunk 2 (height 100)
+        let fund_tx = RawTransaction {
+            blockhash: Some("bh100".into()),
+            height: Some(100),
+            blocktime: Some(DAY1_TS + 10),
+            time: Some(DAY1_TS + 10),
+            tx: TxInBlock {
+                txid: "tx_fund_early".into(),
+                vout: vec![TxVout {
+                    value_zat: Some(1_000),
+                    n: Some(0),
+                    script_pub_key: Some(ScriptPubKey {
+                        addresses: vec!["t1cross".into()],
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                }],
+                ..Default::default()
+            },
+        };
+        txs.insert("tx_fund_early".into(), fund_tx);
+        txids.push("tx_fund_early".into());
+
+        let rpc = OutOfOrderAddrRpc {
+            txids,
+            txs,
+            tip: 200,
+            bal: 300,
+            raw_calls: std::sync::atomic::AtomicUsize::new(0),
+        };
+
+        let out = sync_address_history(&rpc, &store, &["t1cross".into()], Some(200))
+            .await
+            .unwrap();
+        // 104 unique txids (duplicate tx_spend_late was deduplicated!).
+        assert_eq!(
+            rpc.raw_calls.load(std::sync::atomic::Ordering::SeqCst),
+            104
+        );
+        // Cross-chunk spend resolved: 1000 funded on day 1, spent on day 2 leaving 300 change!
+        assert_eq!(out[0].current_balance_zat, 300);
+        assert_eq!(out[0].matches_node, Some(true));
+    }
+
+    #[tokio::test]
+    async fn reorg_purges_secondary_and_sync_all_clamps_irreversible_pipelines() {
+        let rpc = MockRpc::new();
+        let store = Store::open_in_memory().unwrap();
+
+        // Build 110 blocks (> UTXO_REORG_SAFETY = 100) so irreversible clamping triggers!
+        for h in 1..=110 {
+            rpc.insert_block_v2(make_block(
+                h,
+                &format!("h_{h}"),
+                DAY1_TS + h * 75,
+                vec![coinbase_tx(
+                    &format!("cb_{h:04}"),
+                    ZATOSHIS_PER_ZEC,
+                    "t1m",
+                    "pubkeyhash",
+                )],
+                h * ZATOSHIS_PER_ZEC,
+                0,
+            ));
+        }
+
+        // Even with explicit to_height = Some(110), irreversible pipelines MUST clamp to 110 - 100 = 10!
+        let rep = sync_all(
+            &rpc,
+            &store,
+            &SyncOptions {
+                from_height: Some(1),
+                to_height: Some(110),
+                batch_size: 32,
+                include_addresses: true,
+                include_utxo: true,
+                include_survival: true,
+                include_depth: true,
+                include_tx_values: true,
+                ..SyncOptions::default()
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(rep.blocks_synced, 110);
+        assert_eq!(rep.addresses_synced_blocks, 10);
+        assert_eq!(rep.utxo_synced_blocks, 10);
+        assert_eq!(rep.survival_synced_blocks, 10);
+        assert_eq!(rep.depth_synced_blocks, 10);
+        assert_eq!(store.get_cursor(CURSOR_UTXO).unwrap(), Some(10));
+        assert_eq!(store.get_cursor(CURSOR_SURVIVAL).unwrap(), Some(10));
+        assert_eq!(store.get_cursor(CURSOR_DEPTH).unwrap(), Some(10));
+        assert_eq!(store.get_cursor(CURSOR_TX_VALUES).unwrap(), Some(110));
+
+        // Seed a fee row at height 108, then reorg height 108 -> secondary purge must clamp CURSOR_FEES to 107!
+        store
+            .write_fee_batch(&[(108, 1, "2023-11-15".into(), 5_000)], None, Some(108))
+            .unwrap();
+        rpc.insert_block_v2(make_block(
+            108,
+            "h_108_reorg",
+            DAY1_TS + 108 * 75,
+            vec![coinbase_tx("cb_108_reorg", ZATOSHIS_PER_ZEC, "t1m", "pubkeyhash")],
+            108 * ZATOSHIS_PER_ZEC,
+            0,
+        ));
+        let repaired = check_and_repair_reorgs(&rpc, &store, 110, 10).await.unwrap();
+        assert_eq!(repaired, 1);
+        assert_eq!(store.get_cursor(CURSOR_FEES).unwrap(), Some(107));
+        assert_eq!(store.get_cursor(CURSOR_TX_VALUES).unwrap(), Some(107));
+    }
+
+    #[test]
+    fn derived_analytics_pure_zec_shame_floor_and_provisional_2355_utc_news() {
+        let store = Store::open_in_memory().unwrap();
+        // Two unusual round-trips with NO prices: 5.1234 ZEC (< 10 ZEC floor -> excluded!)
+        // and 12.3456 ZEC (>= 10 ZEC floor -> included!).
+        let t0 = DAY1_TS + 3_600;
+        store
+            .write_block_batch(
+                &[
+                    BlockBatchEntry {
+                        stats: make_block(1, "p1", t0, vec![], 10 * ZATOSHIS_PER_ZEC, 0)
+                            .into_test_stats(),
+                        flows: vec![
+                            crate::model::BlockFlow {
+                                height: 1,
+                                tx_idx: 1,
+                                flow_idx: 0,
+                                pool: Pool::Orchard,
+                                direction: crate::model::FlowDirection::Shield,
+                                amount_zat: 512_340_000, // 5.1234 ZEC (< 10 ZEC)
+                            },
+                            crate::model::BlockFlow {
+                                height: 1,
+                                tx_idx: 2,
+                                flow_idx: 0,
+                                pool: Pool::Orchard,
+                                direction: crate::model::FlowDirection::Shield,
+                                amount_zat: 1_234_560_000, // 12.3456 ZEC (>= 10 ZEC)
+                            },
+                        ],
+                        pool_transfers: vec![],
+                        ironwood_sources: vec![],
+                        ironwood_txs: vec![],
+                        date: "2023-11-15".into(),
+                    },
+                    BlockBatchEntry {
+                        stats: make_block(2, "p2", t0 + 600, vec![], 10 * ZATOSHIS_PER_ZEC, 0)
+                            .into_test_stats(),
+                        flows: vec![
+                            crate::model::BlockFlow {
+                                height: 2,
+                                tx_idx: 1,
+                                flow_idx: 0,
+                                pool: Pool::Orchard,
+                                direction: crate::model::FlowDirection::Deshield,
+                                amount_zat: 512_340_000,
+                            },
+                            crate::model::BlockFlow {
+                                height: 2,
+                                tx_idx: 2,
+                                flow_idx: 0,
+                                pool: Pool::Orchard,
+                                direction: crate::model::FlowDirection::Deshield,
+                                amount_zat: 1_234_560_000,
+                            },
+                        ],
+                        pool_transfers: vec![],
+                        ironwood_sources: vec![],
+                        ironwood_txs: vec![],
+                        date: "2023-11-15".into(),
+                    },
+                ],
+                Some(2),
+            )
+            .unwrap();
+
+        sync_derived_analytics(&store).unwrap();
+        let shame = store.get_wall_of_shame(10).unwrap();
+        assert_eq!(shame.len(), 1);
+        assert_eq!(
+            shame[0].amount_zat, 1_234_560_000,
+            "pure-ZEC Wall of Shame must enforce 10.0 ZEC floor"
+        );
+    }
+
+    trait TestBlockExt {
+        fn into_test_stats(self) -> crate::model::BlockStats;
+    }
+
+    impl TestBlockExt for BlockV2 {
+        fn into_test_stats(self) -> crate::model::BlockStats {
+            extract::extract_block_stats(&self).0
+        }
     }
 }

@@ -5,32 +5,50 @@
 //! while diagnostic logs are directed exclusively to `stderr` so piped JSON
 //! and CSV (`metrics tx-by-pool-csv`) remain uncorrupted.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fmt::Write as _;
+use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::sync::Arc;
 use std::time::Duration;
 
-use anyhow::{Context, Result, anyhow};
+use anyhow::{Context, Result, anyhow, bail};
 use chrono::{DateTime, NaiveDate};
 use clap::{Parser, Subcommand, ValueEnum};
 use futures::future::join_all;
 use serde::{Deserialize, Serialize};
 
-use crate::consensus::{nearest_rank_percentiles, zat_to_zec};
+use crate::consensus::{FoundersDayInput, LAST_FR_HEIGHT, nearest_rank_percentiles, zat_to_zec};
 use crate::extract;
 use crate::indexer::{self, DEFAULT_BATCH_SIZE, RESOLVE_CHUNK, SyncOptions, SyncReport};
 use crate::metrics::{
-    self, DevFundReport, FoundersReport, IronwoodReport, MetricSnapshot, MetricWindowKind,
-    NsmReport, OrchardTurnstileReport,
+    self, DevFundReport, FoundersReport, IronwoodReport, METRIC_CATALOG, MetricDoc, MetricSnapshot,
+    MetricWindowKind, NsmReport, OrchardTurnstileReport,
 };
 use crate::model::{
     BlockStats, DailyFeeStats, DailyNewAddresses, DailyPoolCoinAge, DailyShieldHopStats,
-    DailyStats, IronwoodSourceFlow, IronwoodTxFlow, PoolTransfer, TipSnapshot, UtxoCohortRow,
+    DailyStats, FlowDirection, IronwoodSourceFlow, IronwoodTxFlow, PoolTransfer, TipSnapshot,
+    UtxoCohortRow,
+};
+use crate::p2p::{self, CrawlSummary, DEFAULT_PORT};
+use crate::prices::{
+    ConfigurablePriceClient, DailyPrice, PriceConfig, PriceDisclosure, PriceSourceKind, SpotPrice,
+};
+use crate::privacy::{
+    self, AmountSuggestReport, BlockPace, IndexWeight, NewsEvent, OrchardForensicsReport,
+    PrivacySuggestionsReport, ShameIncident,
 };
 use crate::rpc::{RpcClient, RpcConfig, ZcashRpc};
-use crate::store::{CURSOR_UTXO, DailyPoolTransfer, Store, StoreStatus};
+use crate::store::{
+    ActivityReport, AddrWatchSummary, CURSOR_UTXO, DailyPoolTransfer, LargestWalletsReport, Store,
+    StoreStatus, TxValueDailyRow, UtxoDepthRow, UtxoSurvivalRow,
+};
+use crate::valuation::{
+    self, AdoptionReport, AdoptionVerdict, CostBasisInput, DcaFrequency, FoundersValuationSummary,
+    PoolCostBasisReport, PoolPnlReport, RealizedReport, TransparentPnlReport, TxValueHistInput,
+    TxValueUsdDistribution, ValuationResponse, ZecDcaReport,
+};
 use crate::verify::{
     self, CheckStatus, SelfAuditReport, VerificationReport, VerifyMode, VerifyOptions,
 };
@@ -86,6 +104,32 @@ pub struct Cli {
     )]
     pub db: PathBuf,
 
+    /// External (or local CSV) ZEC/USD price source for optional hybrid USD analytics
+    /// (none, coinmetrics, kraken, coinbase, coingecko, zecstats, custom, csv)
+    #[arg(
+        long,
+        global = true,
+        env = "ZECSTATS_PRICE_SOURCE",
+        default_value = "none"
+    )]
+    pub price_source: String,
+
+    /// Optional API key for the configured ZEC/USD price source (e.g. CoinGecko demo key)
+    #[arg(long, global = true, env = "ZECSTATS_PRICE_API_KEY")]
+    pub price_api_key: Option<String>,
+
+    /// Custom daily ZEC/USD price history URL (for --price-source custom or zecstats base URL)
+    #[arg(long, global = true, env = "ZECSTATS_PRICE_URL")]
+    pub price_url: Option<String>,
+
+    /// Custom ZEC/USD spot price URL (optional override for --price-source custom or coinmetrics)
+    #[arg(long, global = true, env = "ZECSTATS_PRICE_SPOT_URL")]
+    pub price_spot_url: Option<String>,
+
+    /// Path to a local `date,zec_usd` CSV file (for --price-source csv)
+    #[arg(long, global = true, env = "ZECSTATS_PRICE_CSV")]
+    pub price_csv: Option<PathBuf>,
+
     /// Emit machine-readable JSON output to stdout
     #[arg(long, global = true)]
     pub json: bool,
@@ -109,6 +153,19 @@ impl Cli {
             backfill_max_inflight: defaults.backfill_max_inflight.min(max_inflight),
             timeout_secs: defaults.timeout_secs,
         }
+    }
+
+    /// Construct a [`PriceConfig`] from the parsed global price flags.
+    pub fn price_config(&self) -> Result<PriceConfig> {
+        let source: PriceSourceKind = self.price_source.parse()?;
+        Ok(PriceConfig {
+            source,
+            api_key: self.price_api_key.clone(),
+            custom_url: self.price_url.clone(),
+            spot_url: self.price_spot_url.clone(),
+            csv_path: self.price_csv.clone(),
+            ..PriceConfig::default()
+        })
     }
 }
 
@@ -156,7 +213,25 @@ pub enum Commands {
         /// Enable 48-address Founders' Reward balance sweep
         #[arg(long)]
         founders: bool,
-        /// Enable all 5 optional backfills (fees, addresses, utxo, activity, founders)
+        /// Sync daily and spot ZEC/USD prices from the configured --price-source
+        #[arg(long)]
+        prices: bool,
+        /// Enable forward-only weekly UTXO cohort survival and spend-cohort matrix replay
+        #[arg(long)]
+        survival: bool,
+        /// Enable forward-only UTXO depth-from-coinbase replay
+        #[arg(long)]
+        depth: bool,
+        /// Enable per-transaction transparent value distribution and histogram backfill
+        #[arg(long)]
+        tx_values: bool,
+        /// Resolve top live transparent UTXOs into the largest-wallets table
+        #[arg(long)]
+        largest_wallets: bool,
+        /// Rebuild local derived analytics (UTXO P&L cohorts, amount usage, Wall of Shame, news)
+        #[arg(long)]
+        derived: bool,
+        /// Enable all node pipelines + --derived (+ --prices when --price-source != none)
         #[arg(long)]
         all: bool,
         /// Loop continuously, sleeping --interval seconds between sync passes
@@ -167,7 +242,7 @@ pub enum Commands {
         interval: u64,
     },
 
-    /// Query computed on-chain metrics from the local SQLite cache
+    /// Query computed on-chain (and explicitly disclosed ZEC/USD hybrid) metrics from SQLite
     Metrics {
         #[command(subcommand)]
         kind: MetricsKind,
@@ -231,18 +306,65 @@ pub enum Commands {
         /// Enable Founders' Reward address sweep in the background sync loop
         #[arg(long)]
         founders: bool,
-        /// Enable all 5 optional backfills in the background sync loop
+        /// Enable UTXO survival & spend-cohort matrix replay in the background sync loop
+        #[arg(long)]
+        survival: bool,
+        /// Enable UTXO depth-from-coinbase replay in the background sync loop
+        #[arg(long)]
+        depth: bool,
+        /// Enable transparent tx-value distribution backfill in the background sync loop
+        #[arg(long)]
+        tx_values: bool,
+        /// Enable largest transparent wallets resolution in the background sync loop
+        #[arg(long)]
+        largest_wallets: bool,
+        /// Enable local derived analytics rebuild in the background sync loop
+        #[arg(long)]
+        derived: bool,
+        /// Enable all node backfills and derived analytics in the background sync loop
         #[arg(long)]
         all: bool,
         /// Allow /v1/verify and zecmetrics.verify to target arbitrary hosts (disables SSRF/origin allowlist)
         #[arg(long)]
         allow_any_verify_target: bool,
     },
+
+    /// Probe and crawl reachable Zcash mainnet P2P peers (version/verack/getaddr)
+    Crawl {
+        /// Seed peer address(es) as HOST:PORT (repeatable; resolves mainnet DNS seeds if omitted)
+        #[arg(long = "seed")]
+        seeds: Vec<String>,
+        /// Maximum number of peers to probe
+        #[arg(long, default_value_t = 32)]
+        max_peers: usize,
+        /// Maximum concurrent P2P handshakes
+        #[arg(long, default_value_t = 16)]
+        concurrency: usize,
+        /// Per-peer TCP connect and handshake timeout in seconds
+        #[arg(long, default_value_t = 6)]
+        timeout_secs: u64,
+    },
+
+    /// Replay (with --sync) or display cached daily balance history for arbitrary transparent addresses
+    AddressHistory {
+        /// One or more transparent Zcash addresses to inspect
+        #[arg(required = true)]
+        addresses: Vec<String>,
+        /// Sync address history from the local Zcash node before displaying
+        #[arg(long)]
+        sync: bool,
+        /// Optional inclusive upper block height bound when syncing
+        #[arg(long)]
+        to: Option<i64>,
+    },
 }
 
 /// Metrics query subcommands backed by the local SQLite cache.
 #[derive(Debug, Clone, Subcommand)]
 pub enum MetricsKind {
+    /// Print the complete metric catalog tagged ON-CHAIN vs ON-CHAIN + ZEC PRICE
+    Catalog,
+
     /// Headline 7-day average and end-of-day on-chain metric summary table
     Summary,
 
@@ -369,6 +491,173 @@ pub enum MetricsKind {
     /// Orchard turnstile conservation audit report
     OrchardTurnstile,
 
+    /// 24-hour post-NU7 block count and median inter-block arrival gap
+    BlockPace,
+
+    /// Transparent activity 4-leaf behavioral taxonomy and Ironwood-adjusted 7d direction
+    Activity {
+        /// Aggregation window for the time series (daily, weekly, or monthly)
+        #[arg(long, default_value = "daily")]
+        window: String,
+    },
+
+    /// Daily transparent transaction value percentiles (plus USD pooled percentiles when prices cached)
+    TxValues {
+        /// Transaction cut (transparent, deshield, or all)
+        #[arg(long, default_value = "all")]
+        class: String,
+        /// Inclusive lower UTC date bound (YYYY-MM-DD)
+        #[arg(long)]
+        from: Option<String>,
+        /// Inclusive upper UTC date bound (YYYY-MM-DD)
+        #[arg(long)]
+        to: Option<String>,
+        /// Return only the most recent N daily rows
+        #[arg(long)]
+        limit: Option<usize>,
+    },
+
+    /// Weekly UTXO creation-cohort survival triangle
+    UtxoSurvival {
+        /// Show only the newest snapshot week
+        #[arg(long)]
+        latest: bool,
+    },
+
+    /// Transparent UTXO depth-from-coinbase cohort snapshots
+    UtxoDepth {
+        /// Inclusive lower UTC date bound (YYYY-MM-DD)
+        #[arg(long)]
+        from: Option<String>,
+        /// Inclusive upper UTC date bound (YYYY-MM-DD)
+        #[arg(long)]
+        to: Option<String>,
+        /// Return only the most recent N distinct snapshot dates
+        #[arg(long)]
+        limit: Option<usize>,
+    },
+
+    /// Largest live transparent addresses resolved from top UTXOs
+    LargestWallets {
+        /// Maximum number of wallets to display
+        #[arg(long, default_value_t = 50)]
+        limit: usize,
+    },
+
+    /// Orchard turnstile forensic audit (ISI, Benford MAD, lag profile, post-disclosure drain)
+    OrchardForensics,
+
+    /// Nearest actively-used 4-sig-fig shield/deshield blend-in amounts
+    AmountSuggest {
+        /// Target ZEC amount (0 < amount <= 1,000,000,000)
+        #[arg(long)]
+        amount: f64,
+        /// Flow direction (shield or deshield)
+        #[arg(long, default_value = "shield")]
+        dir: String,
+    },
+
+    /// Ranked round-amount anonymity-set leaders across orders of magnitude
+    PrivacySuggestions,
+
+    /// Wall of Shame distinctive shield-to-deshield round-trip incidents
+    Shame {
+        /// Maximum number of incidents to display
+        #[arg(long, default_value_t = 50)]
+        limit: usize,
+    },
+
+    /// Detected on-chain anomalies, movers, cross-pool migrations, and milestones
+    News {
+        /// Optional theme filter (e.g. tx, flows, hashrate, supply, price, migration)
+        #[arg(long)]
+        theme: Option<String>,
+        /// Maximum number of events to display
+        #[arg(long, default_value_t = 30)]
+        limit: usize,
+    },
+
+    /// Cached ZEC/USD spot quote and daily close history
+    Prices {
+        /// Inclusive lower UTC date bound (YYYY-MM-DD)
+        #[arg(long)]
+        from: Option<String>,
+        /// Inclusive upper UTC date bound (YYYY-MM-DD)
+        #[arg(long)]
+        to: Option<String>,
+        /// Return only the most recent N daily rows
+        #[arg(long)]
+        limit: Option<usize>,
+    },
+
+    /// [HYBRID ZEC/USD] Per-pool average acquisition cost basis across all 5 pools
+    PoolCostBasis {
+        /// Inclusive lower UTC date bound (YYYY-MM-DD)
+        #[arg(long)]
+        from: Option<String>,
+        /// Inclusive upper UTC date bound (YYYY-MM-DD)
+        #[arg(long)]
+        to: Option<String>,
+        /// Return only the most recent N distinct UTC dates
+        #[arg(long)]
+        limit: Option<usize>,
+    },
+
+    /// [HYBRID ZEC/USD] Chain-wide realized cap, realized price, market cap, and MVRV
+    Realized {
+        /// Inclusive lower UTC date bound (YYYY-MM-DD)
+        #[arg(long)]
+        from: Option<String>,
+        /// Inclusive upper UTC date bound (YYYY-MM-DD)
+        #[arg(long)]
+        to: Option<String>,
+        /// Return only the most recent N daily rows
+        #[arg(long)]
+        limit: Option<usize>,
+    },
+
+    /// [HYBRID ZEC/USD] Valuation suite: MVRV Z-Score, NUPL, Puell Multiple, Thermocap & native bands
+    Valuation {
+        /// Inclusive lower UTC date bound (YYYY-MM-DD)
+        #[arg(long)]
+        from: Option<String>,
+        /// Inclusive upper UTC date bound (YYYY-MM-DD)
+        #[arg(long)]
+        to: Option<String>,
+        /// Return only the most recent N daily rows
+        #[arg(long)]
+        limit: Option<usize>,
+    },
+
+    /// [HYBRID ZEC/USD] Transparent UTXO profitability & unrealized P&L
+    Pnl,
+
+    /// [HYBRID ZEC/USD] Per-pool profitability across Transparent, Sprout, Sapling, Orchard & Ironwood
+    PoolPnl,
+
+    /// [HYBRID ZEC/USD] Founders' Reward historical USD valuation at issuance-day closes
+    FoundersValuation {
+        /// Return only the most recent N daily rows in the detail table
+        #[arg(long)]
+        limit: Option<usize>,
+    },
+
+    /// [HYBRID ZEC/USD] Price-adjusted adoption beta indexes (spot & realized anchors)
+    Adoption,
+
+    /// [HYBRID ZEC/USD] ZEC/USD dollar-cost averaging simulator with XIRR & risk stats
+    Dca {
+        /// Starting UTC date (YYYY-MM-DD, clamped to >= 2016-10-29)
+        #[arg(long, default_value = "2016-10-29")]
+        start: String,
+        /// USD amount invested per scheduled purchase
+        #[arg(long, default_value_t = 100.0)]
+        amount: f64,
+        /// Purchase cadence (daily, weekly, monthly, or quarterly)
+        #[arg(long, default_value = "monthly")]
+        freq: String,
+    },
+
     /// Local SQLite cache row counts, height coverage, and indexer cursors
     Status,
 }
@@ -430,6 +719,23 @@ pub struct UtxoMetricsView {
     pub cohorts: Vec<UtxoCohortRow>,
 }
 
+/// Combined daily ZEC transparent transaction-value percentiles and optional
+/// cached-price USD distribution emitted by `metrics tx-values`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct TxValuesMetricsView {
+    pub class: String,
+    pub daily: Vec<TxValueDailyRow>,
+    pub usd_distribution: Option<TxValueUsdDistribution>,
+}
+
+/// Cached ZEC/USD spot quote and daily close history emitted by `metrics prices`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct PricesMetricsView {
+    pub disclosure: PriceDisclosure,
+    pub spot: Option<SpotPrice>,
+    pub daily: Vec<DailyPrice>,
+}
+
 // ---------------------------------------------------------------------------
 // Top-Level Command Dispatcher
 // ---------------------------------------------------------------------------
@@ -442,6 +748,7 @@ pub async fn run(cli: Cli) -> Result<ExitCode> {
     let json_mode = cli.json;
     let rpc_cfg = cli.rpc_config();
     let db_path = cli.db.clone();
+    let price_cfg_result = cli.price_config();
 
     match cli.command {
         Commands::Tip => {
@@ -469,10 +776,24 @@ pub async fn run(cli: Cli) -> Result<ExitCode> {
             utxo,
             activity,
             founders,
+            prices,
+            survival,
+            depth,
+            tx_values,
+            largest_wallets,
+            derived,
             all,
             continuous,
             interval,
         } => {
+            let price_cfg = price_cfg_result?;
+            let sync_prices_enabled = prices || (all && price_cfg.source != PriceSourceKind::None);
+            let price_client = if sync_prices_enabled {
+                Some(ConfigurablePriceClient::new(price_cfg)?)
+            } else {
+                None
+            };
+
             let rpc = RpcClient::new(rpc_cfg)?;
             let store = Store::open(&db_path)?;
 
@@ -504,10 +825,15 @@ pub async fn run(cli: Cli) -> Result<ExitCode> {
                 include_utxo: all || utxo,
                 include_activity: all || activity,
                 include_founders: all || founders,
+                include_survival: all || survival,
+                include_depth: all || depth,
+                include_tx_values: all || tx_values,
+                include_largest_wallets: all || largest_wallets,
+                include_derived: all || derived,
             };
 
             if !continuous {
-                let report = indexer::sync_all(&rpc, &store, &opts).await?;
+                let report = run_sync_pass(&rpc, &store, &opts, price_client.as_ref()).await?;
                 emit(&report, json_mode, format_sync_report)?;
                 return Ok(ExitCode::SUCCESS);
             }
@@ -521,7 +847,7 @@ pub async fn run(cli: Cli) -> Result<ExitCode> {
                 }
                 first_pass = false;
 
-                match indexer::sync_all(&rpc, &store, &opts).await {
+                match run_sync_pass(&rpc, &store, &opts, price_client.as_ref()).await {
                     Ok(report) => {
                         if json_mode {
                             // Compact single-line NDJSON for continuous mode.
@@ -547,6 +873,10 @@ pub async fn run(cli: Cli) -> Result<ExitCode> {
         }
 
         Commands::Metrics { kind } => {
+            if matches!(kind, MetricsKind::Catalog) {
+                emit(METRIC_CATALOG, json_mode, format_metric_catalog)?;
+                return Ok(ExitCode::SUCCESS);
+            }
             let store = Store::open(&db_path)?;
             run_metrics(&store, kind, json_mode)?;
             Ok(ExitCode::SUCCESS)
@@ -578,8 +908,13 @@ pub async fn run(cli: Cli) -> Result<ExitCode> {
             sample_blocks,
             no_auto_sync,
         } => {
-            validate_opt_date("--from-date", from_date.as_deref())?;
-            validate_opt_date("--to-date", to_date.as_deref())?;
+            validate_cli_date_range(
+                "--from-date",
+                from_date.as_deref(),
+                "--to-date",
+                to_date.as_deref(),
+            )?;
+            verify::validate_remote_base_url(&url)?;
 
             let rpc = RpcClient::new(rpc_cfg)?;
             let store = Store::open(&db_path)?;
@@ -638,9 +973,15 @@ pub async fn run(cli: Cli) -> Result<ExitCode> {
             utxo,
             activity,
             founders,
+            survival,
+            depth,
+            tx_values,
+            largest_wallets,
+            derived,
             all,
             allow_any_verify_target,
         } => {
+            let price_config = price_cfg_result?;
             let rpc: Arc<dyn ZcashRpc> = Arc::new(RpcClient::new(rpc_cfg)?);
             let store = Store::open(&db_path)?;
             let config = crate::server::ServerConfig {
@@ -653,15 +994,131 @@ pub async fn run(cli: Cli) -> Result<ExitCode> {
                     include_utxo: all || utxo,
                     include_activity: all || activity,
                     include_founders: all || founders,
+                    include_survival: all || survival,
+                    include_depth: all || depth,
+                    include_tx_values: all || tx_values,
+                    include_largest_wallets: all || largest_wallets,
+                    include_derived: all || derived,
                     ..SyncOptions::default()
                 },
+                price_config,
                 allow_any_verify_target,
                 ..crate::server::ServerConfig::default()
             };
             crate::server::serve(rpc, store, config).await?;
             Ok(ExitCode::SUCCESS)
         }
+
+        Commands::Crawl {
+            seeds,
+            max_peers,
+            concurrency,
+            timeout_secs,
+        } => {
+            let seed_addrs = resolve_crawl_seeds(&seeds).await?;
+            let summary = p2p::crawl_peers(
+                seed_addrs,
+                max_peers,
+                concurrency,
+                Duration::from_secs(timeout_secs.max(1)),
+            )
+            .await;
+            emit(&summary, json_mode, format_crawl_summary)?;
+            Ok(ExitCode::SUCCESS)
+        }
+
+        Commands::AddressHistory {
+            addresses,
+            sync,
+            to,
+        } => {
+            let mut trimmed_addrs = Vec::with_capacity(addresses.len());
+            for raw in &addresses {
+                let t = raw.trim();
+                if t.is_empty() {
+                    bail!("address must not be empty");
+                }
+                trimmed_addrs.push(t.to_string());
+            }
+
+            let store = Store::open(&db_path)?;
+            let summaries = if sync {
+                let rpc = RpcClient::new(rpc_cfg)?;
+                indexer::sync_address_history(&rpc, &store, &trimmed_addrs, to).await?
+            } else {
+                let mut out = Vec::with_capacity(trimmed_addrs.len());
+                for addr in &trimmed_addrs {
+                    if store.get_addr_watch_progress(addr)?.is_none() {
+                        bail!(
+                            "address '{addr}' is not cached locally; pass --sync to replay from your Zcash node"
+                        );
+                    }
+                    out.push(store.load_addr_watch_history(addr)?);
+                }
+                out
+            };
+            emit(summaries.as_slice(), json_mode, format_address_history)?;
+            Ok(ExitCode::SUCCESS)
+        }
     }
+}
+
+async fn run_sync_pass(
+    rpc: &RpcClient,
+    store: &Store,
+    opts: &SyncOptions,
+    price_client: Option<&ConfigurablePriceClient>,
+) -> Result<SyncReport> {
+    let prices_synced = if let Some(provider) = price_client {
+        indexer::sync_prices(provider, store, None, None).await?
+    } else {
+        0
+    };
+    let mut report = indexer::sync_all(rpc, store, opts).await?;
+    report.prices_synced = prices_synced;
+    Ok(report)
+}
+
+async fn resolve_crawl_seeds(seeds: &[String]) -> Result<Vec<SocketAddr>> {
+    if seeds.is_empty() {
+        return Ok(p2p::resolve_dns_seeds().await);
+    }
+
+    let mut seen = HashSet::new();
+    let mut out = Vec::new();
+    for raw in seeds {
+        let s = raw.trim();
+        if s.is_empty() {
+            bail!("--seed value must not be empty");
+        }
+        if let Ok(addr) = s.parse::<SocketAddr>() {
+            if seen.insert(addr) {
+                out.push(addr);
+            }
+            continue;
+        }
+        let resolved: Vec<SocketAddr> = match tokio::net::lookup_host(s).await {
+            Ok(iter) => iter.collect(),
+            Err(_) if !s.contains(':') => tokio::net::lookup_host((s, DEFAULT_PORT))
+                .await
+                .with_context(|| format!("failed to resolve --seed '{s}' (expected HOST:PORT)"))?
+                .collect(),
+            Err(err) => {
+                return Err(anyhow!(
+                    "failed to resolve --seed '{s}' (expected HOST:PORT): {err}"
+                ));
+            }
+        };
+        if resolved.is_empty() {
+            bail!("--seed '{s}' resolved to no socket addresses");
+        }
+        for addr in resolved {
+            if seen.insert(addr) {
+                out.push(addr);
+            }
+        }
+    }
+    Ok(out)
 }
 
 // ---------------------------------------------------------------------------
@@ -883,18 +1340,60 @@ fn query_block_ironwood(
     Ok((sources, txs))
 }
 
-fn validate_iso_date(flag: &str, value: &str) -> Result<()> {
-    if value.len() != 10 || NaiveDate::parse_from_str(value, "%Y-%m-%d").is_err() {
-        anyhow::bail!("invalid {flag} date '{value}' (expected YYYY-MM-DD)");
+/// Strictly validate a CLI date flag (`YYYY-MM-DD`) and return the parsed
+/// [`NaiveDate`].
+pub fn validate_cli_date(flag: &str, value: &str) -> Result<NaiveDate> {
+    if value.len() != 10 {
+        bail!("invalid {flag} date '{value}' (expected YYYY-MM-DD)");
+    }
+    NaiveDate::parse_from_str(value, "%Y-%m-%d")
+        .map_err(|_| anyhow!("invalid {flag} date '{value}' (expected YYYY-MM-DD)"))
+}
+
+fn validate_opt_cli_date(flag: &str, value: Option<&str>) -> Result<Option<NaiveDate>> {
+    value.map(|v| validate_cli_date(flag, v)).transpose()
+}
+
+fn validate_cli_date_range(
+    from_flag: &str,
+    from: Option<&str>,
+    to_flag: &str,
+    to: Option<&str>,
+) -> Result<()> {
+    let f = validate_opt_cli_date(from_flag, from)?;
+    let t = validate_opt_cli_date(to_flag, to)?;
+    if let (Some(fd), Some(td)) = (f, t)
+        && fd > td
+    {
+        bail!(
+            "invalid date range: {from_flag} ({}) is after {to_flag} ({})",
+            from.unwrap_or_default(),
+            to.unwrap_or_default()
+        );
     }
     Ok(())
 }
 
-fn validate_opt_date(flag: &str, value: Option<&str>) -> Result<()> {
-    if let Some(v) = value {
-        validate_iso_date(flag, v)?;
+fn require_cached_prices(store: &Store) -> Result<(BTreeMap<String, f64>, String)> {
+    let (prices, source) = store.get_daily_price_map()?;
+    if prices.is_empty() {
+        bail!(
+            "this hybrid ZEC/USD metric requires cached daily ZEC/USD prices, but none are stored.\n\
+             Configure a price source with --price-source <coinmetrics|kraken|coinbase|coingecko|zecstats|custom|csv> \
+             (or env ZECSTATS_PRICE_SOURCE) and run `zecstats_core --price-source <SOURCE> sync --prices`."
+        );
     }
-    Ok(())
+    Ok((prices, source))
+}
+
+fn parse_dca_freq(raw: &str) -> Result<DcaFrequency> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "daily" => Ok(DcaFrequency::Daily),
+        "weekly" => Ok(DcaFrequency::Weekly),
+        "monthly" => Ok(DcaFrequency::Monthly),
+        "quarterly" => Ok(DcaFrequency::Quarterly),
+        other => bail!("invalid --freq '{other}' (expected daily, weekly, monthly, or quarterly)"),
+    }
 }
 
 fn take_tail<T>(mut rows: Vec<T>, limit: Option<usize>) -> Vec<T> {
@@ -934,6 +1433,8 @@ where
 
 fn run_metrics(store: &Store, kind: MetricsKind, json_mode: bool) -> Result<()> {
     match kind {
+        MetricsKind::Catalog => emit(METRIC_CATALOG, json_mode, format_metric_catalog),
+
         MetricsKind::Summary => {
             let daily = store.get_daily_stats(None, None)?;
             let fees = store.get_daily_fee_stats(None, None)?;
@@ -943,8 +1444,7 @@ fn run_metrics(store: &Store, kind: MetricsKind, json_mode: bool) -> Result<()> 
         }
 
         MetricsKind::Daily { from, to, limit } => {
-            validate_opt_date("--from", from.as_deref())?;
-            validate_opt_date("--to", to.as_deref())?;
+            validate_cli_date_range("--from", from.as_deref(), "--to", to.as_deref())?;
             let rows = take_tail(
                 store.get_daily_stats(from.as_deref(), to.as_deref())?,
                 limit,
@@ -953,8 +1453,7 @@ fn run_metrics(store: &Store, kind: MetricsKind, json_mode: bool) -> Result<()> 
         }
 
         MetricsKind::TxByPoolCsv { from, to } => {
-            validate_opt_date("--from", from.as_deref())?;
-            validate_opt_date("--to", to.as_deref())?;
+            validate_cli_date_range("--from", from.as_deref(), "--to", to.as_deref())?;
             let daily = store.get_daily_stats(from.as_deref(), to.as_deref())?;
             let csv = metrics::build_tx_by_pool_csv(&daily);
             if json_mode {
@@ -970,8 +1469,7 @@ fn run_metrics(store: &Store, kind: MetricsKind, json_mode: bool) -> Result<()> 
         }
 
         MetricsKind::Nsm { from, to } => {
-            validate_opt_date("--from", from.as_deref())?;
-            validate_opt_date("--to", to.as_deref())?;
+            validate_cli_date_range("--from", from.as_deref(), "--to", to.as_deref())?;
             let daily = store.get_daily_stats(None, None)?;
             let latest = store.latest_block()?;
             let prev_24h = match &latest {
@@ -1001,15 +1499,13 @@ fn run_metrics(store: &Store, kind: MetricsKind, json_mode: bool) -> Result<()> 
         }
 
         MetricsKind::PoolTransfers { from, to } => {
-            validate_opt_date("--from", from.as_deref())?;
-            validate_opt_date("--to", to.as_deref())?;
+            validate_cli_date_range("--from", from.as_deref(), "--to", to.as_deref())?;
             let rows = store.get_daily_pool_transfers(from.as_deref(), to.as_deref())?;
             emit(rows.as_slice(), json_mode, format_pool_transfers)
         }
 
         MetricsKind::Fees { from, to, limit } => {
-            validate_opt_date("--from", from.as_deref())?;
-            validate_opt_date("--to", to.as_deref())?;
+            validate_cli_date_range("--from", from.as_deref(), "--to", to.as_deref())?;
             let rows = take_tail(
                 store.get_daily_fee_stats(from.as_deref(), to.as_deref())?,
                 limit,
@@ -1018,8 +1514,7 @@ fn run_metrics(store: &Store, kind: MetricsKind, json_mode: bool) -> Result<()> 
         }
 
         MetricsKind::Addresses { from, to, limit } => {
-            validate_opt_date("--from", from.as_deref())?;
-            validate_opt_date("--to", to.as_deref())?;
+            validate_cli_date_range("--from", from.as_deref(), "--to", to.as_deref())?;
             let rows = take_tail(
                 store.get_daily_new_addresses(from.as_deref(), to.as_deref())?,
                 limit,
@@ -1033,8 +1528,7 @@ fn run_metrics(store: &Store, kind: MetricsKind, json_mode: bool) -> Result<()> 
             to,
             limit,
         } => {
-            validate_opt_date("--from", from.as_deref())?;
-            validate_opt_date("--to", to.as_deref())?;
+            validate_cli_date_range("--from", from.as_deref(), "--to", to.as_deref())?;
             let rows = take_tail_dates(
                 store.get_shield_hop_daily(class.as_deref(), from.as_deref(), to.as_deref())?,
                 limit,
@@ -1044,8 +1538,7 @@ fn run_metrics(store: &Store, kind: MetricsKind, json_mode: bool) -> Result<()> 
         }
 
         MetricsKind::CoinAge { from, to, limit } => {
-            validate_opt_date("--from", from.as_deref())?;
-            validate_opt_date("--to", to.as_deref())?;
+            validate_cli_date_range("--from", from.as_deref(), "--to", to.as_deref())?;
             let rows = take_tail_dates(
                 store.get_pool_coin_ages(from.as_deref(), to.as_deref())?,
                 limit,
@@ -1055,8 +1548,7 @@ fn run_metrics(store: &Store, kind: MetricsKind, json_mode: bool) -> Result<()> 
         }
 
         MetricsKind::Utxo { from, to, limit } => {
-            validate_opt_date("--from", from.as_deref())?;
-            validate_opt_date("--to", to.as_deref())?;
+            validate_cli_date_range("--from", from.as_deref(), "--to", to.as_deref())?;
             let (live_total_zat, live_utxo_count) = store.utxo_summary()?;
             let utxo_cursor = store.get_cursor(CURSOR_UTXO)?;
             let cohorts = take_tail_dates(
@@ -1095,6 +1587,318 @@ fn run_metrics(store: &Store, kind: MetricsKind, json_mode: bool) -> Result<()> 
             let daily = store.get_daily_stats(None, None)?;
             let report = metrics::build_orchard_turnstile_report(&daily);
             emit(&report, json_mode, format_orchard_turnstile)
+        }
+
+        MetricsKind::BlockPace => {
+            let pace = store.get_block_pace_24h()?;
+            emit(&pace, json_mode, format_block_pace)
+        }
+
+        MetricsKind::Activity { window } => {
+            let normalized = window.trim().to_ascii_lowercase();
+            if !matches!(normalized.as_str(), "daily" | "weekly" | "monthly") {
+                bail!(
+                    "invalid --window '{window}' (expected daily, weekly, or monthly)"
+                );
+            }
+            let report = store.load_activity_report(&normalized)?;
+            emit(&report, json_mode, format_activity_report)
+        }
+
+        MetricsKind::TxValues {
+            class,
+            from,
+            to,
+            limit,
+        } => {
+            validate_cli_date_range("--from", from.as_deref(), "--to", to.as_deref())?;
+            let normalized = class.trim().to_ascii_lowercase();
+            if !matches!(normalized.as_str(), "transparent" | "deshield" | "all") {
+                bail!(
+                    "invalid --class '{class}' (expected transparent, deshield, or all)"
+                );
+            }
+            let daily = take_tail(
+                store.get_tx_value_daily(Some(&normalized), from.as_deref(), to.as_deref())?,
+                limit,
+            );
+            let (price_map, price_source) = store.get_daily_price_map()?;
+            let usd_distribution = if !price_map.is_empty() {
+                let hist_rows =
+                    store.get_tx_value_hist(Some(&normalized), from.as_deref(), to.as_deref())?;
+                if hist_rows.is_empty() {
+                    None
+                } else {
+                    let inputs: Vec<TxValueHistInput> =
+                        hist_rows.iter().map(TxValueHistInput::from).collect();
+                    Some(valuation::rebin_tx_values_usd(
+                        &inputs,
+                        &price_map,
+                        &price_source,
+                    ))
+                }
+            } else {
+                None
+            };
+            let view = TxValuesMetricsView {
+                class: normalized,
+                daily,
+                usd_distribution,
+            };
+            emit(&view, json_mode, format_tx_values)
+        }
+
+        MetricsKind::UtxoSurvival { latest } => {
+            let rows = store.get_utxo_survival(latest)?;
+            emit(rows.as_slice(), json_mode, format_utxo_survival)
+        }
+
+        MetricsKind::UtxoDepth { from, to, limit } => {
+            validate_cli_date_range("--from", from.as_deref(), "--to", to.as_deref())?;
+            let rows = take_tail_dates(
+                store.get_utxo_depth(from.as_deref(), to.as_deref())?,
+                limit,
+                |r| r.date.as_str(),
+            );
+            emit(rows.as_slice(), json_mode, format_utxo_depth)
+        }
+
+        MetricsKind::LargestWallets { limit } => {
+            let report = store.load_largest_wallets(limit)?;
+            emit(&report, json_mode, format_largest_wallets)
+        }
+
+        MetricsKind::OrchardForensics => {
+            let report = store.load_orchard_forensics()?;
+            emit(&report, json_mode, format_orchard_forensics)
+        }
+
+        MetricsKind::AmountSuggest { amount, dir } => {
+            let dir_norm = dir.trim().to_ascii_lowercase();
+            let direction = FlowDirection::parse(&dir_norm)
+                .ok_or_else(|| anyhow!("invalid --dir '{dir}' (expected shield or deshield)"))?;
+            let usage = store.get_amount_usage()?;
+            let report = privacy::suggest_amounts(&usage, amount, direction)?;
+            emit(&report, json_mode, format_amount_suggest)
+        }
+
+        MetricsKind::PrivacySuggestions => {
+            let report = store.load_privacy_suggestions(100)?;
+            emit(&report, json_mode, format_privacy_suggestions)
+        }
+
+        MetricsKind::Shame { limit } => {
+            let incidents = store.get_wall_of_shame(limit)?;
+            let disclosure = if incidents.iter().any(|i| i.shield_usd.is_some()) {
+                let (_, src) = store.get_daily_price_map()?;
+                let source = if src.is_empty() {
+                    "external".to_string()
+                } else {
+                    src
+                };
+                Some(PriceDisclosure::new(source))
+            } else {
+                None
+            };
+            emit(incidents.as_slice(), json_mode, |rows| {
+                let mut out = String::new();
+                if let Some(ref d) = disclosure {
+                    out.push_str(&format_price_disclosure(d));
+                    let _ = writeln!(out);
+                }
+                out.push_str(&format_wall_of_shame(rows));
+                out
+            })
+        }
+
+        MetricsKind::News { theme, limit } => {
+            let events = store.get_news_events(theme.as_deref(), limit)?;
+            let disclosure = if events.iter().any(|e| e.theme == "price") {
+                let (_, src) = store.get_daily_price_map()?;
+                let source = if src.is_empty() {
+                    "external".to_string()
+                } else {
+                    src
+                };
+                Some(PriceDisclosure::new(source))
+            } else {
+                None
+            };
+            emit(events.as_slice(), json_mode, |rows| {
+                let mut out = String::new();
+                if let Some(ref d) = disclosure {
+                    out.push_str(&format_price_disclosure(d));
+                    let _ = writeln!(out);
+                }
+                out.push_str(&format_news_events(rows));
+                out
+            })
+        }
+
+        MetricsKind::Prices { from, to, limit } => {
+            validate_cli_date_range("--from", from.as_deref(), "--to", to.as_deref())?;
+            let spot = store.get_spot_price()?;
+            let (all_prices, daily_source) = store.get_daily_price_map()?;
+            if spot.is_none() && all_prices.is_empty() {
+                bail!(
+                    "no ZEC/USD prices cached locally.\n\
+                     Configure a price source with --price-source <coinmetrics|kraken|coinbase|coingecko|zecstats|custom|csv> \
+                     (or env ZECSTATS_PRICE_SOURCE) and run `zecstats_core --price-source <SOURCE> sync --prices`."
+                );
+            }
+            let daily = take_tail(
+                store.get_daily_prices(from.as_deref(), to.as_deref())?,
+                limit,
+            );
+            let source = if !daily_source.is_empty() {
+                daily_source
+            } else {
+                spot.as_ref()
+                    .map(|s| s.source.clone())
+                    .unwrap_or_else(|| "external".to_string())
+            };
+            let view = PricesMetricsView {
+                disclosure: PriceDisclosure::new(source),
+                spot,
+                daily,
+            };
+            emit(&view, json_mode, format_prices_view)
+        }
+
+        MetricsKind::PoolCostBasis { from, to, limit } => {
+            validate_cli_date_range("--from", from.as_deref(), "--to", to.as_deref())?;
+            let (prices, price_source) = require_cached_prices(store)?;
+            let daily = store.get_daily_stats(None, None)?;
+            let inputs: Vec<CostBasisInput> = daily.iter().map(CostBasisInput::from).collect();
+            let series = valuation::cost_basis_series(&inputs, &prices);
+            let mut report = valuation::build_pool_cost_basis(&series, &price_source);
+            if from.is_some() || to.is_some() {
+                report.rows.retain(|r| {
+                    from.as_deref().is_none_or(|f| r.date.as_str() >= f)
+                        && to.as_deref().is_none_or(|t| r.date.as_str() <= t)
+                });
+            }
+            report.rows = take_tail_dates(report.rows, limit, |r| r.date.as_str());
+            emit(&report, json_mode, format_pool_cost_basis)
+        }
+
+        MetricsKind::Realized { from, to, limit } => {
+            validate_cli_date_range("--from", from.as_deref(), "--to", to.as_deref())?;
+            let (prices, price_source) = require_cached_prices(store)?;
+            let daily = store.get_daily_stats(None, None)?;
+            let inputs: Vec<CostBasisInput> = daily.iter().map(CostBasisInput::from).collect();
+            let series = valuation::cost_basis_series(&inputs, &prices);
+            let mut report = valuation::build_realized_report(&series, &price_source);
+            if from.is_some() || to.is_some() {
+                report.days.retain(|d| {
+                    from.as_deref().is_none_or(|f| d.date.as_str() >= f)
+                        && to.as_deref().is_none_or(|t| d.date.as_str() <= t)
+                });
+            }
+            report.days = take_tail(report.days, limit);
+            emit(&report, json_mode, format_realized_report)
+        }
+
+        MetricsKind::Valuation { from, to, limit } => {
+            validate_cli_date_range("--from", from.as_deref(), "--to", to.as_deref())?;
+            let (prices, price_source) = require_cached_prices(store)?;
+            let daily = store.get_daily_stats(None, None)?;
+            let inputs: Vec<CostBasisInput> = daily.iter().map(CostBasisInput::from).collect();
+            let series = valuation::cost_basis_series(&inputs, &prices);
+            let mut report = valuation::build_valuation_report(&series, &price_source);
+            if from.is_some() || to.is_some() {
+                report.days.retain(|d| {
+                    from.as_deref().is_none_or(|f| d.date.as_str() >= f)
+                        && to.as_deref().is_none_or(|t| d.date.as_str() <= t)
+                });
+            }
+            report.days = take_tail(report.days, limit);
+            emit(&report, json_mode, format_valuation_report)
+        }
+
+        MetricsKind::Pnl => {
+            let (prices, daily_source) = require_cached_prices(store)?;
+            let (price_now, price_source) =
+                crate::server::resolve_spot_or_latest_close(store, &prices, &daily_source)?
+                    .ok_or_else(|| anyhow!("no positive ZEC/USD price available in cache"))?;
+            let cohorts = store.get_utxo_pnl_cohorts()?;
+            let report =
+                valuation::build_transparent_pnl(&cohorts, &prices, price_now, &price_source)
+                    .ok_or_else(|| {
+                        anyhow!(
+                            "no priced transparent UTXO P&L cohorts found; run `zecstats_core sync --utxo --derived` first"
+                        )
+                    })?;
+            emit(&report, json_mode, format_transparent_pnl)
+        }
+
+        MetricsKind::PoolPnl => {
+            let (prices, daily_source) = require_cached_prices(store)?;
+            let (price_now, price_source) =
+                crate::server::resolve_spot_or_latest_close(store, &prices, &daily_source)?
+                    .ok_or_else(|| anyhow!("no positive ZEC/USD price available in cache"))?;
+            let daily = store.get_daily_stats(None, None)?;
+            let cohorts = store.get_utxo_pnl_cohorts()?;
+            let report =
+                valuation::build_pool_pnl(&daily, &cohorts, &prices, price_now, &price_source)
+                    .ok_or_else(|| {
+                        anyhow!("unable to compute pool P&L (missing positive ZEC/USD price)")
+                    })?;
+            emit(&report, json_mode, format_pool_pnl)
+        }
+
+        MetricsKind::FoundersValuation { limit } => {
+            let (prices, price_source) = require_cached_prices(store)?;
+            let daily = store.get_daily_stats(None, None)?;
+            let inputs: Vec<FoundersDayInput> = daily
+                .iter()
+                .filter(|d| d.block_start <= LAST_FR_HEIGHT)
+                .map(|d| FoundersDayInput {
+                    date: d.date.clone(),
+                    block_start: d.block_start,
+                    block_end: d.block_end,
+                })
+                .collect();
+            let mut report = valuation::value_founders_reward(&inputs, &prices, &price_source);
+            report.days = take_tail(report.days, limit);
+            emit(&report, json_mode, format_founders_valuation)
+        }
+
+        MetricsKind::Adoption => {
+            let (prices, price_source) = require_cached_prices(store)?;
+            let daily = store.get_daily_stats(None, None)?;
+            let addresses = store.get_daily_new_addresses(None, None)?;
+            let inputs = valuation::build_adoption_inputs(&daily, &addresses, &prices);
+            let report =
+                valuation::build_adoption_report(&inputs, !addresses.is_empty(), &price_source);
+            emit(&report, json_mode, format_adoption_report)
+        }
+
+        MetricsKind::Dca {
+            start,
+            amount,
+            freq,
+        } => {
+            let start_date = validate_cli_date("--start", &start)?;
+            if !amount.is_finite() || amount <= 0.0 || amount > 1e12 {
+                bail!("--amount must be a finite USD value > 0 and <= 1e12 (got {amount})");
+            }
+            let cadence = parse_dca_freq(&freq)?;
+            let (prices, price_source) = require_cached_prices(store)?;
+            let end_str = prices
+                .keys()
+                .next_back()
+                .ok_or_else(|| anyhow!("no cached daily prices available"))?;
+            let end_date = validate_cli_date("latest cached price", end_str)?;
+            let report = valuation::build_zec_dca_report(
+                &prices,
+                start_date,
+                end_date,
+                amount,
+                cadence,
+                &price_source,
+            );
+            emit(&report, json_mode, format_dca_report)
         }
 
         MetricsKind::Status => {
@@ -1165,6 +1969,52 @@ fn format_f64_commas(val: f64, decimals: usize) -> String {
 
 fn format_zec2(zat: i64) -> String {
     format_f64_commas(zat_to_zec(zat), 2)
+}
+
+fn format_usd(val: f64) -> String {
+    if !val.is_finite() {
+        return "n/a".to_string();
+    }
+    let sign = if val.is_sign_negative() && val != 0.0 {
+        "-"
+    } else {
+        ""
+    };
+    format!("{sign}${}", format_f64_commas(val.abs(), 2))
+}
+
+fn format_usd_compact(val: f64) -> String {
+    if !val.is_finite() {
+        return "n/a".to_string();
+    }
+    let sign = if val.is_sign_negative() && val != 0.0 {
+        "-"
+    } else {
+        ""
+    };
+    let abs = val.abs();
+    if abs >= 1e9 {
+        format!("{sign}${:.2}B", abs / 1e9)
+    } else if abs >= 1e6 {
+        format!("{sign}${:.2}M", abs / 1e6)
+    } else if abs >= 1e3 {
+        format!("{sign}${:.2}K", abs / 1e3)
+    } else {
+        format!("{sign}${abs:.2}")
+    }
+}
+
+/// Render an explicit provenance disclosure banner for any report that mixes
+/// consensus-verified Zcash node data with external ZEC/USD price data.
+pub fn format_price_disclosure(disclosure: &PriceDisclosure) -> String {
+    let mut out = String::new();
+    let _ = writeln!(
+        out,
+        "[EXTERNAL PRICE DISCLOSURE] Source: {}",
+        disclosure.price_source
+    );
+    let _ = writeln!(out, "  {}", disclosure.note);
+    out
 }
 
 fn format_timestamp_utc(ts: i64) -> String {
@@ -1657,6 +2507,62 @@ pub fn format_sync_report(report: &SyncReport) -> String {
             out,
             "{:<24} {} addresses",
             "Founders Updated:", report.founders_updated
+        );
+    }
+    if report.prices_synced > 0 {
+        let _ = writeln!(
+            out,
+            "{:<24} {} days",
+            "Prices Synced:",
+            format_u64_commas(report.prices_synced as u64)
+        );
+    }
+    if report.survival_synced_blocks > 0 {
+        let _ = writeln!(
+            out,
+            "{:<24} {} blocks",
+            "Survival Blocks:",
+            format_u64_commas(report.survival_synced_blocks as u64)
+        );
+    }
+    if report.depth_synced_blocks > 0 {
+        let _ = writeln!(
+            out,
+            "{:<24} {} blocks",
+            "Depth Blocks:",
+            format_u64_commas(report.depth_synced_blocks as u64)
+        );
+    }
+    if report.tx_values_synced_blocks > 0 {
+        let _ = writeln!(
+            out,
+            "{:<24} {} blocks",
+            "Tx-Value Blocks:",
+            format_u64_commas(report.tx_values_synced_blocks as u64)
+        );
+    }
+    if report.largest_wallets_updated > 0 {
+        let _ = writeln!(
+            out,
+            "{:<24} {} wallets",
+            "Largest Wallets:",
+            format_u64_commas(report.largest_wallets_updated as u64)
+        );
+    }
+    if report.pnl_cohorts_updated > 0 {
+        let _ = writeln!(
+            out,
+            "{:<24} {} cohorts",
+            "P&L Cohorts:",
+            format_u64_commas(report.pnl_cohorts_updated as u64)
+        );
+    }
+    if report.news_events_updated > 0 {
+        let _ = writeln!(
+            out,
+            "{:<24} {} events",
+            "News Events:",
+            format_u64_commas(report.news_events_updated as u64)
         );
     }
     if !report.warnings.is_empty() {
@@ -2381,6 +3287,12 @@ pub fn format_store_status(status: &StoreStatus) -> String {
     );
     let _ = writeln!(
         out,
+        "{:<22} {}",
+        "Daily Prices Cached:",
+        format_i64_commas(status.daily_prices_count)
+    );
+    let _ = writeln!(
+        out,
         "{:<22} {}/48",
         "Founders Addresses:", status.founders_covered
     );
@@ -2401,6 +3313,1199 @@ pub fn format_store_status(status: &StoreStatus) -> String {
         "  {:<18} {}",
         "activity_cursor:",
         fmt_cur(status.activity_cursor)
+    );
+    let _ = writeln!(
+        out,
+        "  {:<18} {}",
+        "survival_cursor:",
+        fmt_cur(status.survival_cursor)
+    );
+    let _ = writeln!(
+        out,
+        "  {:<18} {}",
+        "depth_cursor:",
+        fmt_cur(status.depth_cursor)
+    );
+    let _ = writeln!(
+        out,
+        "  {:<18} {}",
+        "tx_values_cursor:",
+        fmt_cur(status.tx_values_cursor)
+    );
+    out
+}
+
+/// Render a [`CrawlSummary`] of reachable Zcash mainnet P2P peers.
+pub fn format_crawl_summary(summary: &CrawlSummary) -> String {
+    let mut out = String::new();
+    let _ = writeln!(out, "Zcash Mainnet P2P Peer Crawl");
+    let _ = writeln!(out, "============================");
+    let _ = writeln!(
+        out,
+        "{:<24} {}",
+        "Peers Probed:",
+        format_u64_commas(summary.probed as u64)
+    );
+    let _ = writeln!(
+        out,
+        "{:<24} {}",
+        "Reachable Mainnet:",
+        format_u64_commas(summary.reachable as u64)
+    );
+    let _ = writeln!(
+        out,
+        "{:<24} {}",
+        "Discovered Addresses:",
+        format_u64_commas(summary.discovered_addrs.len() as u64)
+    );
+    if !summary.mainnet_peers.is_empty() {
+        let _ = writeln!(out);
+        let _ = writeln!(
+            out,
+            "{:<24} {:>8} {:>10} {:>8} {:>7}  USER AGENT",
+            "PEER", "PROTO", "HEIGHT", "LATENCY", "GOSSIP"
+        );
+        let _ = writeln!(out, "{}", "-".repeat(86));
+        for peer in &summary.mainnet_peers {
+            let _ = writeln!(
+                out,
+                "{:<24} {:>8} {:>10} {:>6}ms {:>7}  {}",
+                peer.addr,
+                peer.version.protocol_version,
+                format_i64_commas(i64::from(peer.version.start_height)),
+                peer.latency_ms,
+                peer.discovered.len(),
+                peer.version.user_agent
+            );
+        }
+    }
+    out
+}
+
+/// Render one or more [`AddrWatchSummary`] replayed transparent address histories.
+pub fn format_address_history(summaries: &[AddrWatchSummary]) -> String {
+    let mut out = String::new();
+    if summaries.is_empty() {
+        let _ = writeln!(out, "No addresses provided.");
+        return out;
+    }
+    for (idx, s) in summaries.iter().enumerate() {
+        if idx > 0 {
+            let _ = writeln!(out);
+        }
+        let _ = writeln!(out, "Address Balance History: {}", s.address);
+        let _ = writeln!(out, "{}", "=".repeat(56));
+        let _ = writeln!(
+            out,
+            "{:<22} {} ZEC ({} zat)",
+            "Current Balance:",
+            format_zec8(s.current_balance_zat),
+            format_i64_commas(s.current_balance_zat)
+        );
+        let _ = writeln!(
+            out,
+            "{:<22} {}",
+            "Scanned Height:",
+            format_i64_commas(s.scanned_to)
+        );
+        let match_str = match s.matches_node {
+            Some(true) => "PASS (matches getaddressbalance)",
+            Some(false) => "FAIL (differs from getaddressbalance)",
+            None => "n/a (not verified or recent activity in reorg margin)",
+        };
+        let _ = writeln!(out, "{:<22} {match_str}", "Matches Node:");
+        if s.series.is_empty() {
+            let _ = writeln!(
+                out,
+                "No cached balance history yet. Run `zecstats_core address-history --sync {}`.",
+                s.address
+            );
+            continue;
+        }
+        let total_pts = s.series.len();
+        let display_start = total_pts.saturating_sub(30);
+        let _ = writeln!(out);
+        if display_start > 0 {
+            let _ = writeln!(
+                out,
+                "Recent Daily Balances (latest 30 of {} days; use --json for full series):",
+                format_u64_commas(total_pts as u64)
+            );
+        } else {
+            let _ = writeln!(out, "Daily Balances:");
+        }
+        let _ = writeln!(out, "{:<12} {:>22}", "DATE", "BALANCE (ZEC)");
+        let _ = writeln!(out, "{}", "-".repeat(36));
+        for pt in &s.series[display_start..] {
+            let _ = writeln!(out, "{:<12} {:>22}", pt.date, format_zec8(pt.balance_zat));
+        }
+    }
+    out
+}
+
+/// Render [`METRIC_CATALOG`] grouped by pure node vs hybrid ZEC/USD provenance.
+pub fn format_metric_catalog(docs: &[MetricDoc]) -> String {
+    let mut out = String::new();
+    let pure_count = docs.iter().filter(|d| !d.requires_price).count();
+    let hybrid_count = docs.iter().filter(|d| d.requires_price).count();
+
+    let _ = writeln!(
+        out,
+        "zecstats_core Metric Catalog ({} total: {} ON-CHAIN, {} ON-CHAIN + ZEC PRICE)",
+        docs.len(),
+        pure_count,
+        hybrid_count
+    );
+    let _ = writeln!(out, "{}", "=".repeat(84));
+
+    for (heading, requires_price, tag) in [
+        ("Pure On-Chain Metrics (Zcash Full Node Only)", false, "ON-CHAIN"),
+        (
+            "Hybrid On-Chain + ZEC/USD Price Metrics (Explicitly Disclosed)",
+            true,
+            "ON-CHAIN + ZEC PRICE",
+        ),
+    ] {
+        let _ = writeln!(out);
+        let _ = writeln!(out, "{heading}");
+        let _ = writeln!(out, "{}", "-".repeat(heading.len()));
+        for doc in docs.iter().filter(|d| d.requires_price == requires_price) {
+            let _ = writeln!(
+                out,
+                "  [{tag}] {:<30} ({}) — {}",
+                doc.id, doc.category, doc.name
+            );
+            let _ = writeln!(out, "      {}", doc.summary);
+        }
+    }
+
+    out
+}
+
+/// Render 24-hour post-NU7 [`BlockPace`].
+pub fn format_block_pace(pace: &Option<BlockPace>) -> String {
+    let mut out = String::new();
+    let _ = writeln!(out, "24-Hour Post-NU7 Block Pace");
+    let _ = writeln!(out, "===========================");
+    match pace {
+        Some(p) => {
+            let _ = writeln!(
+                out,
+                "{:<24} {}",
+                "Blocks (24h):",
+                format_u64_commas(p.blocks_24h as u64)
+            );
+            let _ = writeln!(
+                out,
+                "{:<24} {}s",
+                "Median Inter-Block Gap:",
+                format_i64_commas(p.median_gap_secs)
+            );
+        }
+        None => {
+            let _ = writeln!(
+                out,
+                "Insufficient post-NU7 blocks indexed in the trailing 24h window."
+            );
+        }
+    }
+    out
+}
+
+/// Render a transparent [`ActivityReport`].
+pub fn format_activity_report(report: &ActivityReport) -> String {
+    let mut out = String::new();
+    let _ = writeln!(
+        out,
+        "Transparent Activity Taxonomy (as of {}, window: {})",
+        report.as_of, report.window
+    );
+    let _ = writeln!(out, "{}", "=".repeat(68));
+    let _ = writeln!(
+        out,
+        "Backfill: cursor={} / tip={} ({:.1}%) | classified {}..={}",
+        report
+            .backfill
+            .activity_cursor
+            .map(format_i64_commas)
+            .unwrap_or_else(|| "none".to_string()),
+        report
+            .backfill
+            .chain_height
+            .map(format_i64_commas)
+            .unwrap_or_else(|| "none".to_string()),
+        report.backfill.activity_backfill_pct,
+        report
+            .backfill
+            .earliest_classified_date
+            .as_deref()
+            .unwrap_or("n/a"),
+        report
+            .backfill
+            .latest_classified_date
+            .as_deref()
+            .unwrap_or("n/a"),
+    );
+
+    let _ = writeln!(out);
+    let _ = writeln!(
+        out,
+        "{:<24} {:>16} {:>16} {:>16} {:>9}",
+        "BUCKET", "LAST 7D (ZEC)", "PRIOR 7D (ZEC)", "LAST 30D (ZEC)", "7D TREND"
+    );
+    let _ = writeln!(out, "{}", "-".repeat(86));
+    for (name, b) in [
+        ("Exchanges (sweep)", &report.buckets.exchanges),
+        ("Shielded Savings", &report.buckets.shielded_savings),
+        ("Transient Transparent", &report.buckets.transient_transparent),
+    ] {
+        let trend = b
+            .trend_pct_7d
+            .map(|t| format!("{t:+.1}%"))
+            .unwrap_or_else(|| "n/a".to_string());
+        let _ = writeln!(
+            out,
+            "{:<24} {:>16} {:>16} {:>16} {:>9}",
+            name,
+            format_zec2(b.last_7d.value_zat),
+            format_zec2(b.prior_7d.value_zat),
+            format_zec2(b.last_30d.value_zat),
+            trend
+        );
+    }
+
+    let d = &report.direction;
+    let _ = writeln!(out);
+    let _ = writeln!(out, "Shielding Direction (Ironwood-Adjusted)");
+    let _ = writeln!(out, "---------------------------------------");
+    let _ = writeln!(
+        out,
+        "  Last 7d:  shield {} | deshield {} | net {} ZEC",
+        format_zec2(d.shield_zat_7d),
+        format_zec2(d.deshield_zat_7d),
+        format_zec2(d.net_shield_zat_7d),
+    );
+    let _ = writeln!(
+        out,
+        "  Prior 7d: shield {} | deshield {} | net {} ZEC",
+        format_zec2(d.shield_zat_prior_7d),
+        format_zec2(d.deshield_zat_prior_7d),
+        format_zec2(d.net_shield_zat_prior_7d),
+    );
+
+    if !report.storage.buckets.is_empty() {
+        let _ = writeln!(out);
+        let _ = writeln!(
+            out,
+            "Transparent UTXO Storage (as of {}, long-term 1y+: {} ZEC)",
+            report.storage.date.as_deref().unwrap_or("n/a"),
+            format_zec2(report.storage.long_term_zat)
+        );
+        for c in &report.storage.buckets {
+            let _ = writeln!(
+                out,
+                "  {:<10} {:>16} ZEC ({} UTXOs)",
+                c.cohort,
+                format_zec2(c.total_zat),
+                format_i64_commas(c.utxo_count)
+            );
+        }
+    }
+
+    if !report.daily_series.is_empty() {
+        let n = report.daily_series.len();
+        let start = n.saturating_sub(30);
+        let _ = writeln!(out);
+        if start > 0 {
+            let _ = writeln!(
+                out,
+                "Series (latest 30 of {n} periods; use --json for all):"
+            );
+        }
+        let _ = writeln!(
+            out,
+            "{:<12} {:>16} {:>16} {:>18}",
+            "PERIOD", "EXCHANGES (ZEC)", "SAVINGS (ZEC)", "TRANSIENT (ZEC)"
+        );
+        let _ = writeln!(out, "{}", "-".repeat(66));
+        for pt in &report.daily_series[start..] {
+            let _ = writeln!(
+                out,
+                "{:<12} {:>16} {:>16} {:>18}",
+                pt.date,
+                format_zec2(pt.exchanges_zat),
+                format_zec2(pt.shielded_savings_zat),
+                format_zec2(pt.transient_transparent_zat),
+            );
+        }
+    }
+    out
+}
+
+/// Render [`TxValuesMetricsView`] (daily ZEC percentiles + optional disclosed USD distribution).
+pub fn format_tx_values(view: &TxValuesMetricsView) -> String {
+    let mut out = String::new();
+    let _ = writeln!(
+        out,
+        "Transparent Transaction Value Distribution (class: {})",
+        view.class
+    );
+    let _ = writeln!(out, "{}", "=".repeat(58));
+    if view.daily.is_empty() {
+        let _ = writeln!(
+            out,
+            "No tx_value_daily rows found. Run `zecstats_core sync --tx-values` first."
+        );
+    } else {
+        let _ = writeln!(
+            out,
+            "{:<12} {:>8} {:>14} {:>11} {:>11} {:>12} {:>12}",
+            "DATE", "TXS", "TOTAL (ZEC)", "P50 (ZEC)", "P90 (ZEC)", "P99 (ZEC)", "MAX (ZEC)"
+        );
+        let _ = writeln!(out, "{}", "-".repeat(86));
+        for r in &view.daily {
+            let _ = writeln!(
+                out,
+                "{:<12} {:>8} {:>14} {:>11} {:>11} {:>12} {:>12}",
+                r.date,
+                format_i64_commas(r.tx_count),
+                format_zec2(r.total_zat),
+                format_zec2(r.p50_zat),
+                format_zec2(r.p90_zat),
+                format_zec2(r.p99_zat),
+                format_zec2(r.max_zat),
+            );
+        }
+    }
+
+    if let Some(dist) = &view.usd_distribution {
+        let _ = writeln!(out);
+        out.push_str(&format_price_disclosure(&dist.disclosure));
+        if let Some(p) = dist.pooled {
+            let _ = writeln!(
+                out,
+                "Pooled USD Transaction-Value Percentiles ({} txs, total {}):",
+                format_i64_commas(dist.total_tx),
+                format_usd_compact(dist.total_usd)
+            );
+            let _ = writeln!(
+                out,
+                "  p10={} | p25={} | p50={} | p75={} | p90={} | p95={} | p99={} | p99.9={}",
+                format_usd(p.p10),
+                format_usd(p.p25),
+                format_usd(p.p50),
+                format_usd(p.p75),
+                format_usd(p.p90),
+                format_usd(p.p95),
+                format_usd(p.p99),
+                format_usd(p.p999),
+            );
+        }
+    }
+
+    out
+}
+
+/// Render weekly UTXO cohort survival rows.
+pub fn format_utxo_survival(rows: &[UtxoSurvivalRow]) -> String {
+    let mut out = String::new();
+    if rows.is_empty() {
+        let _ = writeln!(
+            out,
+            "No utxo_cohort_survival rows found. Run `zecstats_core sync --survival` first."
+        );
+        return out;
+    }
+    let _ = writeln!(
+        out,
+        "{:<12} {:<12} {:>10} {:>10} {:>16} {:>16} {:>8}",
+        "SNAPSHOT", "CREATED", "ORIG CNT", "SURV CNT", "ORIG (ZEC)", "SURV (ZEC)", "SURV %"
+    );
+    let _ = writeln!(out, "{}", "-".repeat(90));
+    for r in rows {
+        let _ = writeln!(
+            out,
+            "{:<12} {:<12} {:>10} {:>10} {:>16} {:>16} {:>7.2}%",
+            r.snapshot_week,
+            r.creation_week,
+            format_i64_commas(r.original_count),
+            format_i64_commas(r.surviving_count),
+            format_zec2(r.original_zat),
+            format_zec2(r.surviving_zat),
+            pct_of(r.surviving_zat, r.original_zat),
+        );
+    }
+    out
+}
+
+/// Render UTXO depth-from-coinbase cohort snapshot rows.
+pub fn format_utxo_depth(rows: &[UtxoDepthRow]) -> String {
+    let mut out = String::new();
+    if rows.is_empty() {
+        let _ = writeln!(
+            out,
+            "No utxo_depth_cohorts rows found. Run `zecstats_core sync --depth` first."
+        );
+        return out;
+    }
+    let _ = writeln!(
+        out,
+        "{:<12} {:<12} {:>18} {:>12}",
+        "DATE", "DEPTH", "VALUE (ZEC)", "UTXOS"
+    );
+    let _ = writeln!(out, "{}", "-".repeat(58));
+    for r in rows {
+        let _ = writeln!(
+            out,
+            "{:<12} {:<12} {:>18} {:>12}",
+            r.date,
+            r.depth_bucket,
+            format_zec2(r.total_zat),
+            format_i64_commas(r.utxo_count),
+        );
+    }
+    out
+}
+
+/// Render a [`LargestWalletsReport`].
+pub fn format_largest_wallets(report: &LargestWalletsReport) -> String {
+    let mut out = String::new();
+    let _ = writeln!(out, "Largest Transparent Wallets");
+    let _ = writeln!(out, "===========================");
+    if report.wallets.is_empty() {
+        let _ = writeln!(
+            out,
+            "No largest_wallets rows found. Run `zecstats_core sync --utxo --largest-wallets` first."
+        );
+        return out;
+    }
+    let _ = writeln!(
+        out,
+        "Wallets: {} | Total Tracked: {} ZEC | Updated: {}",
+        report.wallet_count,
+        format_zec2(report.total_tracked_zat),
+        report.updated_at.as_deref().unwrap_or("n/a")
+    );
+    let _ = writeln!(out);
+    let _ = writeln!(
+        out,
+        "{:>4} {:<38} {:<8} {:>20} {:>8}",
+        "#", "ADDRESS", "TYPE", "BALANCE (ZEC)", "UTXOS"
+    );
+    let _ = writeln!(out, "{}", "-".repeat(82));
+    for (idx, w) in report.wallets.iter().enumerate() {
+        let _ = writeln!(
+            out,
+            "{:>4} {:<38} {:<8} {:>20} {:>8}",
+            idx + 1,
+            w.address,
+            w.script_type,
+            format_zec8(w.balance_zat),
+            format_i64_commas(w.utxo_count),
+        );
+    }
+    out
+}
+
+/// Render a full [`OrchardForensicsReport`] (ISI, turnstile check, Benford MAD,
+/// lag profile, and post-disclosure extraction metrics).
+pub fn format_orchard_forensics(report: &OrchardForensicsReport) -> String {
+    let mut out = String::new();
+    let _ = writeln!(out, "Orchard Turnstile Forensics");
+    let _ = writeln!(out, "===========================");
+    let _ = writeln!(
+        out,
+        "Inflation Suspicion Index (ISI): {:.1} / 100",
+        report.index.isi
+    );
+    for c in &report.index.components {
+        let w = match &c.weight {
+            IndexWeight::Numeric(v) => format!("{:.0}%", v * 100.0),
+            IndexWeight::Label(s) => s.clone(),
+        };
+        let _ = writeln!(
+            out,
+            "  {:<32} score={:.3}  weight={}",
+            c.label, c.score, w
+        );
+    }
+
+    let t = &report.turnstile;
+    let status = if t.ever_negative { "BREACH" } else { "PASS" };
+    let _ = writeln!(out);
+    let _ = writeln!(out, "Turnstile Balance Check ({status})");
+    let _ = writeln!(out, "----------------------------------");
+    let _ = writeln!(
+        out,
+        "  Min Observed Balance:  {} ZEC | Min Reconstructed: {} ZEC",
+        format_f64_commas(t.min_balance_zec, 4),
+        format_f64_commas(t.min_reconstructed_zec, 4)
+    );
+    let _ = writeln!(
+        out,
+        "  Reconcile Gap:         {} ZEC | Days: {} (deshield > shield: {})",
+        format_f64_commas(t.reconcile_gap_zec, 4),
+        t.days,
+        t.days_deshield_gt_shield
+    );
+    let _ = writeln!(
+        out,
+        "  Total Shield / Deshield: {} / {} ZEC (ratio {:.3})",
+        format_f64_commas(t.total_shield_zec, 2),
+        format_f64_commas(t.total_deshield_zec, 2),
+        t.deshield_shield_ratio
+    );
+
+    let d = &report.disclosure;
+    let _ = writeln!(out);
+    let _ = writeln!(
+        out,
+        "Post-Disclosure Extraction (found {}, patched {}, disclosed {})",
+        d.found_date, d.patch_date, d.date
+    );
+    let _ = writeln!(out, "------------------------------------------------------------------");
+    let _ = writeln!(
+        out,
+        "  Balance at Disclosure: {} ZEC -> Current: {} ZEC",
+        format_f64_commas(d.balance_at_disclosure_zec, 2),
+        format_f64_commas(d.current_balance_zec, 2)
+    );
+    let _ = writeln!(
+        out,
+        "  Deshielded Since:      {} ZEC | Migrated to Ironwood: {} ZEC",
+        format_f64_commas(d.deshielded_since_zec, 2),
+        format_f64_commas(d.migrated_since_zec, 2)
+    );
+    let _ = writeln!(
+        out,
+        "  Extraction / Net Drain / Retained: {:.1}% / {:.1}% / {:.1}%",
+        d.extraction_fraction * 100.0,
+        d.net_drain_fraction * 100.0,
+        d.retained_fraction * 100.0
+    );
+    let _ = writeln!(
+        out,
+        "  Deshield Rate: pre {:.2}/d -> post {:.2}/d ({:.2}x) | Peak day: {} ZEC",
+        d.pre_deshield_rate_zec_day,
+        d.post_deshield_rate_zec_day,
+        d.deshield_acceleration,
+        format_f64_commas(d.max_daily_deshield_zec, 2)
+    );
+
+    let m = &report.masking;
+    let _ = writeln!(out);
+    let _ = writeln!(
+        out,
+        "Masked-Deshield Lag Profile (same-day r={}, peak lag={:+}d)",
+        m.same_day_r
+            .map(|r| format!("{r:+.3}"))
+            .unwrap_or_else(|| "n/a".to_string()),
+        m.peak_lag
+    );
+    let lag_items: Vec<String> = m
+        .lag_profile
+        .iter()
+        .map(|p| {
+            let r_str = p
+                .r
+                .map(|r| format!("{r:+.2}"))
+                .unwrap_or_else(|| "n/a".to_string());
+            format!("{:+}d:{r_str}", p.lag)
+        })
+        .collect();
+    let _ = writeln!(out, "  {}", lag_items.join("  "));
+
+    let b = &report.benford;
+    let _ = writeln!(out);
+    let _ = writeln!(
+        out,
+        "Benford First-Digit Conformity (n={}, MAD={:.4})",
+        format_u64_commas(b.n),
+        b.mad
+    );
+    for dg in &b.digits {
+        let _ = writeln!(
+            out,
+            "  Digit {}: observed {:5.2}%  expected {:5.2}%",
+            dg.digit,
+            dg.observed * 100.0,
+            dg.expected * 100.0
+        );
+    }
+
+    out
+}
+
+/// Render an [`AmountSuggestReport`].
+pub fn format_amount_suggest(report: &AmountSuggestReport) -> String {
+    let mut out = String::new();
+    let _ = writeln!(
+        out,
+        "Blend-In Amount Suggestions ({} {} ZEC -> rounded {})",
+        report.direction,
+        format_f64_commas(report.query_amount, 4),
+        format_f64_commas(report.rounded_to, 4)
+    );
+    let _ = writeln!(out, "{}", "=".repeat(64));
+    match &report.yours {
+        Some(y) => {
+            let _ = writeln!(
+                out,
+                "Exact bucket match: {} ZEC seen {} times (both dirs: {})",
+                format_f64_commas(y.amount, 4),
+                format_i64_commas(y.count),
+                if y.matched { "yes" } else { "no" }
+            );
+        }
+        None => {
+            let _ = writeln!(
+                out,
+                "Exact bucket match: 0 recent occurrences (distinctive amount)"
+            );
+        }
+    }
+    if report.options.is_empty() {
+        let _ = writeln!(
+            out,
+            "No amount_usage buckets cached yet. Run `zecstats_core sync --derived` first."
+        );
+        return out;
+    }
+    let _ = writeln!(out);
+    let _ = writeln!(
+        out,
+        "{:>16} {:>10} {:>10} {:>10}",
+        "AMOUNT (ZEC)", "COUNT", "DELTA %", "MATCHED"
+    );
+    let _ = writeln!(out, "{}", "-".repeat(50));
+    for opt in report.options.iter().take(20) {
+        let _ = writeln!(
+            out,
+            "{:>16} {:>10} {:>+9.2}% {:>10}",
+            format_f64_commas(opt.amount, 4),
+            format_i64_commas(opt.count),
+            opt.delta_pct,
+            if opt.matched { "yes" } else { "no" }
+        );
+    }
+    out
+}
+
+/// Render a [`PrivacySuggestionsReport`].
+pub fn format_privacy_suggestions(report: &PrivacySuggestionsReport) -> String {
+    let mut out = String::new();
+    let _ = writeln!(out, "Round-Amount Anonymity-Set Leaders");
+    let _ = writeln!(out, "==================================");
+    let _ = writeln!(
+        out,
+        "In-Range Flows: {} shields | {} deshields",
+        format_i64_commas(report.shield_total),
+        format_i64_commas(report.deshield_total)
+    );
+    for bucket in &report.buckets {
+        let _ = writeln!(out);
+        let _ = writeln!(out, "Range: {}", bucket.label);
+        let fmt_top = |items: &[privacy::PrivacySuggestionItem]| -> String {
+            if items.is_empty() {
+                return "none".to_string();
+            }
+            items
+                .iter()
+                .take(4)
+                .map(|it| {
+                    format!(
+                        "{} ZEC ({}, {:.2}%)",
+                        format_f64_commas(it.amount, 2),
+                        format_i64_commas(it.count),
+                        it.share_pct
+                    )
+                })
+                .collect::<Vec<_>>()
+                .join(" | ")
+        };
+        let _ = writeln!(out, "  Shield:   {}", fmt_top(&bucket.shield));
+        let _ = writeln!(out, "  Deshield: {}", fmt_top(&bucket.deshield));
+    }
+    out
+}
+
+/// Render Wall of Shame round-trip incidents.
+pub fn format_wall_of_shame(incidents: &[ShameIncident]) -> String {
+    let mut out = String::new();
+    if incidents.is_empty() {
+        let _ = writeln!(
+            out,
+            "No wall_of_shame incidents found. Run `zecstats_core sync --derived` first."
+        );
+        return out;
+    }
+    let _ = writeln!(out, "Wall of Shame — Distinctive Shield -> Deshield Round-Trips");
+    let _ = writeln!(out, "==========================================================");
+    let _ = writeln!(
+        out,
+        "{:>10} {:<10} {:>10} {:<10} {:>14} {:>12} {:>6} {:>7} {:>10}",
+        "SHLD HT", "POOL", "DESHLD HT", "POOL", "AMOUNT (ZEC)", "USD", "MODE", "DIFF%", "GAP"
+    );
+    let _ = writeln!(out, "{}", "-".repeat(98));
+    for inc in incidents {
+        let usd = inc
+            .shield_usd
+            .map(format_usd)
+            .unwrap_or_else(|| "-".to_string());
+        let _ = writeln!(
+            out,
+            "{:>10} {:<10} {:>10} {:<10} {:>14} {:>12} {:>6} {:>6.3}% {:>10}",
+            format_i64_commas(inc.shield_height),
+            inc.shield_pool.as_str(),
+            format_i64_commas(inc.deshield_height),
+            inc.deshield_pool.as_str(),
+            format_zec2(inc.amount_zat),
+            usd,
+            inc.mode,
+            inc.match_pct,
+            format_duration_secs(inc.gap_seconds),
+        );
+    }
+    out
+}
+
+/// Render detected on-chain [`NewsEvent`] anomalies and milestones.
+pub fn format_news_events(events: &[NewsEvent]) -> String {
+    let mut out = String::new();
+    if events.is_empty() {
+        let _ = writeln!(
+            out,
+            "No news_events found. Run `zecstats_core sync --derived` first."
+        );
+        return out;
+    }
+    let _ = writeln!(out, "On-Chain News & Anomaly Feed ({} events)", events.len());
+    let _ = writeln!(out, "========================================");
+    for ev in events {
+        let _ = writeln!(
+            out,
+            "[{}] ({:<7} | {:<9}) {}",
+            ev.date,
+            ev.severity.to_uppercase(),
+            ev.theme,
+            ev.headline
+        );
+        let _ = writeln!(out, "    {}", ev.body);
+    }
+    out
+}
+
+/// Render cached [`PricesMetricsView`] (spot quote + daily ZEC/USD closes).
+pub fn format_prices_view(view: &PricesMetricsView) -> String {
+    let mut out = format_price_disclosure(&view.disclosure);
+    let _ = writeln!(out);
+    let _ = writeln!(out, "Cached ZEC/USD Prices");
+    let _ = writeln!(out, "=====================");
+    if let Some(spot) = &view.spot {
+        let _ = writeln!(
+            out,
+            "Spot Quote: {} ({}, source: {})",
+            format_usd(spot.zec_usd),
+            spot.timestamp,
+            spot.source
+        );
+    } else {
+        let _ = writeln!(out, "Spot Quote: none cached");
+    }
+    if view.daily.is_empty() {
+        let _ = writeln!(
+            out,
+            "No daily_prices rows cached. Run `zecstats_core --price-source <SOURCE> sync --prices`."
+        );
+        return out;
+    }
+    let _ = writeln!(out);
+    let _ = writeln!(out, "{:<12} {:>14}  SOURCE", "DATE", "ZEC/USD");
+    let _ = writeln!(out, "{}", "-".repeat(42));
+    for r in &view.daily {
+        let _ = writeln!(out, "{:<12} {:>14}  {}", r.date, format_usd(r.zec_usd), r.source);
+    }
+    out
+}
+
+/// Render a hybrid [`PoolCostBasisReport`] with explicit [`PriceDisclosure`].
+pub fn format_pool_cost_basis(report: &PoolCostBasisReport) -> String {
+    let mut out = format_price_disclosure(&report.disclosure);
+    let _ = writeln!(out);
+    let _ = writeln!(out, "Per-Pool Average Acquisition Cost Basis");
+    let _ = writeln!(out, "=======================================");
+    if report.rows.is_empty() {
+        let _ = writeln!(out, "No priced pool cost-basis rows available.");
+        return out;
+    }
+    let _ = writeln!(
+        out,
+        "{:<12} {:<12} {:>16} {:>18}",
+        "DATE", "POOL", "AVG COST (USD)", "BALANCE (ZEC)"
+    );
+    let _ = writeln!(out, "{}", "-".repeat(62));
+    for r in &report.rows {
+        let _ = writeln!(
+            out,
+            "{:<12} {:<12} {:>16} {:>18}",
+            r.date,
+            r.pool,
+            format_usd(r.avg_acquisition_price),
+            format_f64_commas(r.pool_balance_zec, 2),
+        );
+    }
+    out
+}
+
+/// Render a hybrid [`RealizedReport`] with explicit [`PriceDisclosure`].
+pub fn format_realized_report(report: &RealizedReport) -> String {
+    let mut out = format_price_disclosure(&report.disclosure);
+    let _ = writeln!(out);
+    let _ = writeln!(out, "Chain-Wide Realized Cap, Realized Price & MVRV");
+    let _ = writeln!(out, "==============================================");
+    if report.days.is_empty() {
+        let _ = writeln!(out, "No priced realized-cap days available.");
+        return out;
+    }
+    let _ = writeln!(
+        out,
+        "{:<12} {:>11} {:>11} {:>7} {:>12} {:>12}",
+        "DATE", "SPOT", "REALIZED", "MVRV", "MCAP", "REALIZED CAP"
+    );
+    let _ = writeln!(out, "{}", "-".repeat(70));
+    for d in &report.days {
+        let _ = writeln!(
+            out,
+            "{:<12} {:>11} {:>11} {:>7.2} {:>12} {:>12}",
+            d.date,
+            format_usd(d.spot_price),
+            format_usd(d.realized_price),
+            d.mvrv,
+            format_usd_compact(d.market_cap),
+            format_usd_compact(d.realized_cap),
+        );
+    }
+    out
+}
+
+/// Render a hybrid [`ValuationResponse`] with explicit [`PriceDisclosure`].
+pub fn format_valuation_report(report: &ValuationResponse) -> String {
+    let mut out = format_price_disclosure(&report.disclosure);
+    let _ = writeln!(out);
+    let _ = writeln!(out, "Zcash Valuation Suite (MVRV-Z, NUPL, Puell, Thermocap)");
+    let _ = writeln!(out, "======================================================");
+    let fmt_band = |lo: Option<f64>, hi: Option<f64>| -> String {
+        match (lo, hi) {
+            (Some(a), Some(b)) => format!("p05={a:.2} .. p95={b:.2}"),
+            _ => "warm-up (<365 obs)".to_string(),
+        }
+    };
+    let _ = writeln!(
+        out,
+        "Native 5th/95th Bands ({} post-warmup days): MVRV-Z [{}] | NUPL [{}] | Puell [{}]",
+        report.sample_days,
+        fmt_band(report.mvrv_z_p05, report.mvrv_z_p95),
+        fmt_band(report.nupl_p05, report.nupl_p95),
+        fmt_band(report.puell_p05, report.puell_p95),
+    );
+    if report.days.is_empty() {
+        let _ = writeln!(out, "No valuation days available.");
+        return out;
+    }
+    let _ = writeln!(out);
+    let _ = writeln!(
+        out,
+        "{:<12} {:>10} {:>7} {:>8} {:>8} {:>7} {:>10}",
+        "DATE", "PRICE", "MVRV", "MVRV-Z", "NUPL", "PUELL", "MCAP/TCAP"
+    );
+    let _ = writeln!(out, "{}", "-".repeat(68));
+    let opt2 = |v: Option<f64>| v.map(|x| format!("{x:.2}")).unwrap_or_else(|| "-".to_string());
+    for d in &report.days {
+        let _ = writeln!(
+            out,
+            "{:<12} {:>10} {:>7.2} {:>8} {:>8} {:>7} {:>10}",
+            d.date,
+            format_usd(d.price),
+            d.mvrv,
+            opt2(d.mvrv_z),
+            opt2(d.nupl),
+            opt2(d.puell),
+            opt2(d.mcap_thermocap),
+        );
+    }
+    out
+}
+
+/// Render a hybrid [`TransparentPnlReport`] with explicit [`PriceDisclosure`].
+pub fn format_transparent_pnl(report: &TransparentPnlReport) -> String {
+    let mut out = format_price_disclosure(&report.disclosure);
+    let _ = writeln!(out);
+    let _ = writeln!(out, "Transparent UTXO Profitability & Unrealized P&L");
+    let _ = writeln!(out, "===============================================");
+    let _ = writeln!(
+        out,
+        "{:<24} {}",
+        "Reference Spot Price:",
+        format_usd(report.price_now)
+    );
+    let _ = writeln!(
+        out,
+        "{:<24} {} ZEC ({} UTXOs)",
+        "Transparent Supply:",
+        format_f64_commas(report.transparent_zec, 2),
+        format_i64_commas(report.utxo_count)
+    );
+    let _ = writeln!(
+        out,
+        "{:<24} {:.2}% of value | {:.2}% of UTXOs",
+        "In Profit:", report.pct_value_in_profit, report.pct_count_in_profit
+    );
+    let _ = writeln!(
+        out,
+        "{:<24} {}",
+        "Cost Basis:",
+        format_usd(report.cost_basis_usd)
+    );
+    let _ = writeln!(
+        out,
+        "{:<24} {}",
+        "Market Value:",
+        format_usd(report.market_value_usd)
+    );
+    let _ = writeln!(
+        out,
+        "{:<24} {} (avg {}/UTXO)",
+        "Unrealized P&L:",
+        format_usd(report.unrealized_pnl_usd),
+        format_usd(report.avg_pnl_per_utxo)
+    );
+    let _ = writeln!(
+        out,
+        "{:<24} {} (MVRV {:.2})",
+        "Realized Price:",
+        format_usd(report.realized_price),
+        report.mvrv
+    );
+    out
+}
+
+/// Render a hybrid [`PoolPnlReport`] with explicit [`PriceDisclosure`].
+pub fn format_pool_pnl(report: &PoolPnlReport) -> String {
+    let mut out = format_price_disclosure(&report.disclosure);
+    let _ = writeln!(out);
+    let _ = writeln!(
+        out,
+        "Per-Pool Profitability (reference spot: {})",
+        format_usd(report.price_now)
+    );
+    let _ = writeln!(out, "===========================================");
+    let _ = writeln!(
+        out,
+        "{:<14} {:<7} {:>16} {:>11} {:>14} {:>7}",
+        "POOL", "BASIS", "ZEC", "IN PROFIT", "REALIZED", "MVRV"
+    );
+    let _ = writeln!(out, "{}", "-".repeat(74));
+    for p in &report.pools {
+        let _ = writeln!(
+            out,
+            "{:<14} {:<7} {:>16} {:>10.2}% {:>14} {:>7.2}",
+            p.pool,
+            if p.exact { "exact" } else { "flow" },
+            format_f64_commas(p.zec, 2),
+            p.pct_in_profit,
+            format_usd(p.realized_price),
+            p.mvrv,
+        );
+    }
+    out
+}
+
+/// Render a hybrid [`FoundersValuationSummary`] with explicit [`PriceDisclosure`].
+pub fn format_founders_valuation(report: &FoundersValuationSummary) -> String {
+    let mut out = format_price_disclosure(&report.disclosure);
+    let _ = writeln!(out);
+    let _ = writeln!(out, "Founders' Reward Historical USD Valuation");
+    let _ = writeln!(out, "=========================================");
+    let _ = writeln!(
+        out,
+        "{:<24} {} ZEC",
+        "Total Indexed FR:",
+        format_zec8(report.total_zat)
+    );
+    let _ = writeln!(
+        out,
+        "{:<24} {} ZEC ({})",
+        "Priced Issuance:",
+        format_zec8(report.priced_zat),
+        format_usd(report.total_usd)
+    );
+    let _ = writeln!(
+        out,
+        "{:<24} {} ZEC (never valued at $0)",
+        "Unpriced Issuance:",
+        format_zec8(report.unpriced_zat)
+    );
+    let _ = writeln!(
+        out,
+        "{:<24} {}",
+        "Weighted Avg Price:",
+        report
+            .avg_price_usd
+            .map(format_usd)
+            .unwrap_or_else(|| "n/a".to_string())
+    );
+    if !report.days.is_empty() {
+        let _ = writeln!(out);
+        let _ = writeln!(
+            out,
+            "{:<12} {:>12} {:>12} {:>14} {:>14}",
+            "DATE", "ISSUED ZEC", "ZEC/USD", "DAY USD", "CUM USD"
+        );
+        let _ = writeln!(out, "{}", "-".repeat(68));
+        for d in &report.days {
+            let _ = writeln!(
+                out,
+                "{:<12} {:>12} {:>12} {:>14} {:>14}",
+                d.date,
+                format_f64_commas(d.zec, 2),
+                d.zec_usd
+                    .map(format_usd)
+                    .unwrap_or_else(|| "unpriced".to_string()),
+                d.usd.map(format_usd).unwrap_or_else(|| "-".to_string()),
+                format_usd_compact(d.cum_usd),
+            );
+        }
+    }
+    out
+}
+
+/// Render a hybrid [`AdoptionReport`] with explicit [`PriceDisclosure`].
+pub fn format_adoption_report(report: &AdoptionReport) -> String {
+    let mut out = format_price_disclosure(&report.disclosure);
+    let _ = writeln!(out);
+    let _ = writeln!(
+        out,
+        "Price-Adjusted Adoption Beta Indexes (through {})",
+        report.through.as_deref().unwrap_or("n/a")
+    );
+    let _ = writeln!(out, "=================================================");
+    if report.metrics.is_empty() {
+        let _ = writeln!(out, "Insufficient daily history to compute adoption indexes.");
+        return out;
+    }
+    let fmt_verdict = |v: Option<AdoptionVerdict>| -> &'static str {
+        match v {
+            Some(AdoptionVerdict::Strong) => "STRONG",
+            Some(AdoptionVerdict::InLine) => "IN-LINE",
+            Some(AdoptionVerdict::Weak) => "WEAK",
+            None => "n/a",
+        }
+    };
+    let _ = writeln!(
+        out,
+        "{:<24} {:>9} {:>9} {:<8} {:>9} {:>9} {:<8}",
+        "METRIC", "SPOT B", "SPOT IDX", "VERDICT", "REAL B", "REAL IDX", "VERDICT"
+    );
+    let _ = writeln!(out, "{}", "-".repeat(82));
+    for m in &report.metrics {
+        let sb = m
+            .spot_fit
+            .map(|f| format!("{:+.2}", f.beta))
+            .unwrap_or_else(|| "-".to_string());
+        let si = m
+            .spot_index_latest
+            .map(|x| format!("{x:.1}"))
+            .unwrap_or_else(|| "-".to_string());
+        let rb = m
+            .realized_fit
+            .map(|f| format!("{:+.2}", f.beta))
+            .unwrap_or_else(|| "-".to_string());
+        let ri = m
+            .realized_index_latest
+            .map(|x| format!("{x:.1}"))
+            .unwrap_or_else(|| "-".to_string());
+        let _ = writeln!(
+            out,
+            "{:<24} {:>9} {:>9} {:<8} {:>9} {:>9} {:<8}",
+            m.name,
+            sb,
+            si,
+            fmt_verdict(m.spot_verdict),
+            rb,
+            ri,
+            fmt_verdict(m.realized_verdict),
+        );
+    }
+    out
+}
+
+/// Render a hybrid [`ZecDcaReport`] with explicit [`PriceDisclosure`].
+pub fn format_dca_report(report: &ZecDcaReport) -> String {
+    let mut out = format_price_disclosure(&report.disclosure);
+    let _ = writeln!(out);
+    let _ = writeln!(out, "ZEC/USD Dollar-Cost Averaging (DCA) Simulation");
+    let _ = writeln!(out, "==============================================");
+    let _ = writeln!(
+        out,
+        "{:<24} {} ..= {} ({}, {}/buy)",
+        "Schedule:",
+        report.start,
+        report.end,
+        report.freq.as_str(),
+        format_usd(report.amount_usd)
+    );
+    let _ = writeln!(
+        out,
+        "{:<24} {}",
+        "Purchases Executed:",
+        format_u64_commas(report.result.purchases.len() as u64)
+    );
+    let _ = writeln!(
+        out,
+        "{:<24} {}",
+        "Total Invested:",
+        format_usd(report.result.invested_usd)
+    );
+    let _ = writeln!(
+        out,
+        "{:<24} {} ZEC",
+        "ZEC Accumulated:",
+        format_f64_commas(report.result.final_coins, 6)
+    );
+    let _ = writeln!(
+        out,
+        "{:<24} {} ({})",
+        "Final Value:",
+        format_usd(report.result.final_value_usd),
+        report
+            .multiple
+            .map(|m| format!("{m:.2}x"))
+            .unwrap_or_else(|| "n/a".to_string())
+    );
+
+    let fmt_pct_opt = |v: Option<f64>| -> String {
+        v.map(|x| format!("{:+.2}%", x * 100.0))
+            .unwrap_or_else(|| "n/a".to_string())
+    };
+    let _ = writeln!(out);
+    let _ = writeln!(
+        out,
+        "XIRR (Annualized): selected={} | 1Y={} | 5Y={} | inception={}",
+        fmt_pct_opt(report.cagr_selected),
+        fmt_pct_opt(report.cagr_one_year),
+        fmt_pct_opt(report.cagr_five_year),
+        fmt_pct_opt(report.cagr_inception),
+    );
+    let r = &report.risk_selected;
+    let fmt_num = |v: Option<f64>| v.map(|x| format!("{x:.2}")).unwrap_or_else(|| "n/a".to_string());
+    let _ = writeln!(
+        out,
+        "Risk (Selected):   Sharpe={} | Sortino={} | Vol={} | Downside={} | AnnRet={}",
+        fmt_num(r.sharpe),
+        fmt_num(r.sortino),
+        fmt_pct_opt(r.volatility),
+        fmt_pct_opt(r.downside_deviation),
+        fmt_pct_opt(r.ann_return),
     );
     out
 }
@@ -3108,10 +5213,13 @@ mod tests {
 
     #[test]
     fn date_validation_and_date_aware_limit_slicing() {
-        assert!(validate_iso_date("--from", "2026-12-01").is_ok());
-        assert!(validate_iso_date("--from", "2026-1-1").is_err());
-        assert!(validate_iso_date("--from", "2026-99-99").is_err());
-        assert!(validate_iso_date("--from", "not-a-date").is_err());
+        assert_eq!(
+            validate_cli_date("--from", "2026-12-01").unwrap(),
+            NaiveDate::from_ymd_opt(2026, 12, 1).unwrap()
+        );
+        assert!(validate_cli_date("--from", "2026-1-1").is_err());
+        assert!(validate_cli_date("--from", "2026-99-99").is_err());
+        assert!(validate_cli_date("--from", "not-a-date").is_err());
 
         let rows = vec![
             ("2026-12-01", "all"),
@@ -3127,5 +5235,654 @@ mod tests {
         assert_eq!(sliced[3], ("2026-12-03", "single"));
 
         assert!(take_tail_dates(rows, Some(0), |r| r.0).is_empty());
+    }
+
+    #[test]
+    fn parses_global_price_flags_and_builds_price_config() {
+        let cli = parse(&[
+            "zecstats_core",
+            "--price-source",
+            "coingecko",
+            "--price-api-key",
+            "demo-key-123",
+            "--price-url",
+            "https://example.com/daily.json",
+            "--price-spot-url",
+            "https://example.com/spot.json",
+            "--price-csv",
+            "/tmp/zec-usd.csv",
+            "tip",
+        ]);
+        let cfg = cli.price_config().expect("valid price config");
+        assert_eq!(cfg.source, PriceSourceKind::CoinGecko);
+        assert_eq!(cfg.api_key.as_deref(), Some("demo-key-123"));
+        assert_eq!(
+            cfg.custom_url.as_deref(),
+            Some("https://example.com/daily.json")
+        );
+        assert_eq!(
+            cfg.spot_url.as_deref(),
+            Some("https://example.com/spot.json")
+        );
+        assert_eq!(cfg.csv_path, Some(PathBuf::from("/tmp/zec-usd.csv")));
+
+        // Default is `none`.
+        let default_cli = parse(&["zecstats_core", "tip"]);
+        assert_eq!(
+            default_cli.price_config().unwrap().source,
+            PriceSourceKind::None
+        );
+
+        // Invalid source returns a clear parse error.
+        let bad_cli = parse(&["zecstats_core", "--price-source", "bogus", "tip"]);
+        assert!(bad_cli.price_config().is_err());
+    }
+
+    #[test]
+    fn parses_extended_sync_flags_crawl_and_address_history() {
+        let sync_cli = parse(&[
+            "zecstats_core",
+            "--price-source",
+            "coinmetrics",
+            "sync",
+            "--prices",
+            "--survival",
+            "--depth",
+            "--tx-values",
+            "--largest-wallets",
+            "--derived",
+        ]);
+        match sync_cli.command {
+            Commands::Sync {
+                prices,
+                survival,
+                depth,
+                tx_values,
+                largest_wallets,
+                derived,
+                all,
+                ..
+            } => {
+                assert!(prices && survival && depth && tx_values && largest_wallets && derived);
+                assert!(!all);
+            }
+            other => panic!("unexpected command: {other:?}"),
+        }
+
+        let crawl_cli = parse(&[
+            "zecstats_core",
+            "crawl",
+            "--seed",
+            "1.2.3.4:8233",
+            "--seed",
+            "5.6.7.8:8233",
+            "--max-peers",
+            "64",
+            "--concurrency",
+            "8",
+            "--timeout-secs",
+            "10",
+        ]);
+        match crawl_cli.command {
+            Commands::Crawl {
+                seeds,
+                max_peers,
+                concurrency,
+                timeout_secs,
+            } => {
+                assert_eq!(seeds, vec!["1.2.3.4:8233", "5.6.7.8:8233"]);
+                assert_eq!(max_peers, 64);
+                assert_eq!(concurrency, 8);
+                assert_eq!(timeout_secs, 10);
+            }
+            other => panic!("unexpected command: {other:?}"),
+        }
+
+        // Crawl defaults when --seed is omitted
+        let crawl_defaults = parse(&["zecstats_core", "crawl"]);
+        match crawl_defaults.command {
+            Commands::Crawl {
+                seeds,
+                max_peers,
+                concurrency,
+                timeout_secs,
+            } => {
+                assert!(seeds.is_empty());
+                assert_eq!(max_peers, 32);
+                assert_eq!(concurrency, 16);
+                assert_eq!(timeout_secs, 6);
+            }
+            other => panic!("unexpected command: {other:?}"),
+        }
+
+        let ah_cli = parse(&[
+            "zecstats_core",
+            "address-history",
+            "t1abc",
+            "t3xyz",
+            "--sync",
+            "--to",
+            "3685000",
+        ]);
+        match ah_cli.command {
+            Commands::AddressHistory {
+                addresses,
+                sync,
+                to,
+            } => {
+                assert_eq!(addresses, vec!["t1abc", "t3xyz"]);
+                assert!(sync);
+                assert_eq!(to, Some(3_685_000));
+            }
+            other => panic!("unexpected command: {other:?}"),
+        }
+
+        // Requires at least one address
+        assert!(Cli::try_parse_from(["zecstats_core", "address-history"]).is_err());
+    }
+
+    #[test]
+    fn parses_all_new_metrics_subcommands() {
+        assert!(matches!(
+            parse(&["zecstats_core", "metrics", "catalog"]).command,
+            Commands::Metrics {
+                kind: MetricsKind::Catalog
+            }
+        ));
+        assert!(matches!(
+            parse(&["zecstats_core", "metrics", "block-pace"]).command,
+            Commands::Metrics {
+                kind: MetricsKind::BlockPace
+            }
+        ));
+        assert!(matches!(
+            parse(&["zecstats_core", "metrics", "activity", "--window", "weekly"]).command,
+            Commands::Metrics {
+                kind: MetricsKind::Activity { ref window }
+            } if window == "weekly"
+        ));
+        assert!(matches!(
+            parse(&[
+                "zecstats_core",
+                "metrics",
+                "tx-values",
+                "--class",
+                "deshield",
+                "--from",
+                "2026-11-01",
+                "--to",
+                "2026-11-30",
+                "--limit",
+                "14"
+            ])
+            .command,
+            Commands::Metrics {
+                kind: MetricsKind::TxValues {
+                    ref class,
+                    from: Some(_),
+                    to: Some(_),
+                    limit: Some(14)
+                }
+            } if class == "deshield"
+        ));
+        assert!(matches!(
+            parse(&["zecstats_core", "metrics", "utxo-survival", "--latest"]).command,
+            Commands::Metrics {
+                kind: MetricsKind::UtxoSurvival { latest: true }
+            }
+        ));
+        assert!(matches!(
+            parse(&[
+                "zecstats_core",
+                "metrics",
+                "utxo-depth",
+                "--from",
+                "2026-11-01",
+                "--to",
+                "2026-11-10",
+                "--limit",
+                "5"
+            ])
+            .command,
+            Commands::Metrics {
+                kind: MetricsKind::UtxoDepth {
+                    from: Some(_),
+                    to: Some(_),
+                    limit: Some(5)
+                }
+            }
+        ));
+        assert!(matches!(
+            parse(&["zecstats_core", "metrics", "largest-wallets", "--limit", "25"]).command,
+            Commands::Metrics {
+                kind: MetricsKind::LargestWallets { limit: 25 }
+            }
+        ));
+        assert!(matches!(
+            parse(&["zecstats_core", "metrics", "orchard-forensics"]).command,
+            Commands::Metrics {
+                kind: MetricsKind::OrchardForensics
+            }
+        ));
+        assert!(matches!(
+            parse(&[
+                "zecstats_core",
+                "metrics",
+                "amount-suggest",
+                "--amount",
+                "12.5",
+                "--dir",
+                "deshield"
+            ])
+            .command,
+            Commands::Metrics {
+                kind: MetricsKind::AmountSuggest { amount, ref dir }
+            } if (amount - 12.5).abs() < 1e-12 && dir == "deshield"
+        ));
+        assert!(matches!(
+            parse(&["zecstats_core", "metrics", "privacy-suggestions"]).command,
+            Commands::Metrics {
+                kind: MetricsKind::PrivacySuggestions
+            }
+        ));
+        assert!(matches!(
+            parse(&["zecstats_core", "metrics", "shame", "--limit", "10"]).command,
+            Commands::Metrics {
+                kind: MetricsKind::Shame { limit: 10 }
+            }
+        ));
+        assert!(matches!(
+            parse(&[
+                "zecstats_core",
+                "metrics",
+                "news",
+                "--theme",
+                "flows",
+                "--limit",
+                "15"
+            ])
+            .command,
+            Commands::Metrics {
+                kind: MetricsKind::News {
+                    theme: Some(ref t),
+                    limit: 15
+                }
+            } if t == "flows"
+        ));
+        assert!(matches!(
+            parse(&[
+                "zecstats_core",
+                "metrics",
+                "prices",
+                "--from",
+                "2026-01-01",
+                "--to",
+                "2026-12-31",
+                "--limit",
+                "30"
+            ])
+            .command,
+            Commands::Metrics {
+                kind: MetricsKind::Prices {
+                    from: Some(_),
+                    to: Some(_),
+                    limit: Some(30)
+                }
+            }
+        ));
+        assert!(matches!(
+            parse(&[
+                "zecstats_core",
+                "metrics",
+                "pool-cost-basis",
+                "--from",
+                "2026-01-01",
+                "--to",
+                "2026-06-01",
+                "--limit",
+                "7"
+            ])
+            .command,
+            Commands::Metrics {
+                kind: MetricsKind::PoolCostBasis {
+                    from: Some(_),
+                    to: Some(_),
+                    limit: Some(7)
+                }
+            }
+        ));
+        assert!(matches!(
+            parse(&["zecstats_core", "metrics", "realized", "--limit", "10"]).command,
+            Commands::Metrics {
+                kind: MetricsKind::Realized {
+                    limit: Some(10),
+                    ..
+                }
+            }
+        ));
+        assert!(matches!(
+            parse(&["zecstats_core", "metrics", "valuation", "--limit", "10"]).command,
+            Commands::Metrics {
+                kind: MetricsKind::Valuation {
+                    limit: Some(10),
+                    ..
+                }
+            }
+        ));
+        assert!(matches!(
+            parse(&["zecstats_core", "metrics", "pnl"]).command,
+            Commands::Metrics {
+                kind: MetricsKind::Pnl
+            }
+        ));
+        assert!(matches!(
+            parse(&["zecstats_core", "metrics", "pool-pnl"]).command,
+            Commands::Metrics {
+                kind: MetricsKind::PoolPnl
+            }
+        ));
+        assert!(matches!(
+            parse(&[
+                "zecstats_core",
+                "metrics",
+                "founders-valuation",
+                "--limit",
+                "20"
+            ])
+            .command,
+            Commands::Metrics {
+                kind: MetricsKind::FoundersValuation { limit: Some(20) }
+            }
+        ));
+        assert!(matches!(
+            parse(&["zecstats_core", "metrics", "adoption"]).command,
+            Commands::Metrics {
+                kind: MetricsKind::Adoption
+            }
+        ));
+        assert!(matches!(
+            parse(&[
+                "zecstats_core",
+                "metrics",
+                "dca",
+                "--start",
+                "2021-01-01",
+                "--amount",
+                "250.0",
+                "--freq",
+                "weekly"
+            ])
+            .command,
+            Commands::Metrics {
+                kind: MetricsKind::Dca {
+                    ref start,
+                    amount,
+                    ref freq
+                }
+            } if start == "2021-01-01" && (amount - 250.0).abs() < 1e-12 && freq == "weekly"
+        ));
+    }
+
+    #[test]
+    fn hybrid_commands_require_cached_prices_with_clear_error() {
+        let store = Store::open_in_memory().unwrap();
+        let hybrid_kinds = vec![
+            MetricsKind::PoolCostBasis {
+                from: None,
+                to: None,
+                limit: None,
+            },
+            MetricsKind::Realized {
+                from: None,
+                to: None,
+                limit: None,
+            },
+            MetricsKind::Valuation {
+                from: None,
+                to: None,
+                limit: None,
+            },
+            MetricsKind::Pnl,
+            MetricsKind::PoolPnl,
+            MetricsKind::FoundersValuation { limit: None },
+            MetricsKind::Adoption,
+            MetricsKind::Dca {
+                start: "2021-01-01".to_string(),
+                amount: 100.0,
+                freq: "monthly".to_string(),
+            },
+        ];
+        for kind in hybrid_kinds {
+            let err = run_metrics(&store, kind, false)
+                .expect_err("hybrid metric should fail when daily_prices is empty");
+            let msg = format!("{err}");
+            assert!(
+                msg.contains("--price-source") && msg.contains("sync --prices"),
+                "unexpected error message: {msg}"
+            );
+        }
+
+        // Strict date validation rejects malformed --start on DCA before DB lookup
+        let bad_date = run_metrics(
+            &store,
+            MetricsKind::Dca {
+                start: "2021-1-1".to_string(),
+                amount: 100.0,
+                freq: "monthly".to_string(),
+            },
+            false,
+        );
+        assert!(bad_date.is_err());
+    }
+
+    #[test]
+    fn format_sync_report_and_new_formatters_render_disclosure_and_tables() {
+        // 1. SyncReport new counters
+        let report = SyncReport {
+            chain_tip: 3_685_000,
+            blocks_synced: 100,
+            block_cursor: Some(3_684_995),
+            reorg_repaired: 0,
+            days_aggregated: 2,
+            prices_synced: 365,
+            survival_synced_blocks: 50,
+            depth_synced_blocks: 40,
+            tx_values_synced_blocks: 30,
+            largest_wallets_updated: 20,
+            pnl_cohorts_updated: 15,
+            news_events_updated: 7,
+            ..SyncReport::default()
+        };
+        let sync_txt = format_sync_report(&report);
+        assert!(sync_txt.contains("Prices Synced:"));
+        assert!(sync_txt.contains("Survival Blocks:"));
+        assert!(sync_txt.contains("Depth Blocks:"));
+        assert!(sync_txt.contains("Tx-Value Blocks:"));
+        assert!(sync_txt.contains("Largest Wallets:"));
+        assert!(sync_txt.contains("P&L Cohorts:"));
+        assert!(sync_txt.contains("News Events:"));
+
+        // 2. PriceDisclosure banner
+        let disc = PriceDisclosure::new("coinmetrics");
+        let disc_txt = format_price_disclosure(&disc);
+        assert!(disc_txt.contains("[EXTERNAL PRICE DISCLOSURE] Source: coinmetrics"));
+        assert!(disc_txt.contains("consensus-verified Zcash node data"));
+
+        // 3. Metric catalog tags ON-CHAIN vs ON-CHAIN + ZEC PRICE
+        let cat_txt = format_metric_catalog(METRIC_CATALOG);
+        assert!(cat_txt.contains("[ON-CHAIN]"));
+        assert!(cat_txt.contains("[ON-CHAIN + ZEC PRICE]"));
+        assert!(cat_txt.contains("total_supply"));
+        assert!(cat_txt.contains("mvrv_z_nupl_puell_thermocap") || cat_txt.contains("zec_usd_prices"));
+
+        // 4. Crawl summary
+        let crawl_txt = format_crawl_summary(&CrawlSummary {
+            probed: 10,
+            reachable: 1,
+            mainnet_peers: vec![p2p::PeerProbeResult {
+                addr: "198.51.100.1:8233".into(),
+                version: p2p::PeerVersion {
+                    protocol_version: 170_160,
+                    services: 1,
+                    user_agent: "/Zebra:8.0.0/".into(),
+                    start_height: 3_685_000,
+                },
+                discovered: vec![],
+                latency_ms: 42,
+            }],
+            discovered_addrs: vec!["203.0.113.5:8233".into()],
+        });
+        assert!(crawl_txt.contains("198.51.100.1:8233"));
+        assert!(crawl_txt.contains("/Zebra:8.0.0/"));
+        assert!(crawl_txt.contains("42ms"));
+
+        // 5. Address history
+        let ah_txt = format_address_history(&[AddrWatchSummary {
+            address: "t1TestAddr".into(),
+            scanned_to: 3_684_980,
+            matches_node: Some(true),
+            current_balance_zat: 5 * ZATOSHIS_PER_ZEC,
+            series: vec![crate::store::AddrBalanceSeriesPoint {
+                date: "2026-12-20".into(),
+                balance_zat: 5 * ZATOSHIS_PER_ZEC,
+            }],
+        }]);
+        assert!(ah_txt.contains("t1TestAddr"));
+        assert!(ah_txt.contains("PASS (matches getaddressbalance)"));
+        assert!(ah_txt.contains("5.00000000"));
+
+        // 6. Block pace
+        let pace_txt = format_block_pace(&Some(BlockPace {
+            blocks_24h: 3456,
+            median_gap_secs: 25,
+        }));
+        assert!(pace_txt.contains("3,456"));
+        assert!(pace_txt.contains("25s"));
+
+        // 7. Hybrid reports always include PriceDisclosure
+        let pcb = PoolCostBasisReport {
+            disclosure: PriceDisclosure::new("kraken"),
+            rows: vec![valuation::PoolCostBasisRow {
+                date: "2026-12-20".into(),
+                pool: "orchard".into(),
+                avg_acquisition_price: 42.5,
+                pool_balance_zec: 1_000.0,
+            }],
+        };
+        assert!(format_pool_cost_basis(&pcb).contains("[EXTERNAL PRICE DISCLOSURE] Source: kraken"));
+
+        let dca_prices: BTreeMap<String, f64> = [
+            ("2025-01-01".to_string(), 50.0),
+            ("2025-02-01".to_string(), 60.0),
+            ("2025-03-01".to_string(), 75.0),
+        ]
+        .into_iter()
+        .collect();
+        let dca = valuation::build_zec_dca_report(
+            &dca_prices,
+            NaiveDate::from_ymd_opt(2025, 1, 1).unwrap(),
+            NaiveDate::from_ymd_opt(2025, 3, 1).unwrap(),
+            100.0,
+            DcaFrequency::Monthly,
+            "csv",
+        );
+        let dca_txt = format_dca_report(&dca);
+        assert!(dca_txt.contains("[EXTERNAL PRICE DISCLOSURE] Source: csv"));
+        assert!(dca_txt.contains("$300.00"));
+
+        // 8. TxValues with cached USD distribution displays disclosure & percentiles
+        let txv_view = TxValuesMetricsView {
+            class: "all".into(),
+            daily: vec![],
+            usd_distribution: Some(TxValueUsdDistribution {
+                disclosure: PriceDisclosure::new("coinbase"),
+                hist: vec![],
+                cdf: vec![],
+                pooled: Some(valuation::UsdPooledPercentiles {
+                    p10: 1.0,
+                    p25: 5.0,
+                    p50: 25.0,
+                    p75: 100.0,
+                    p90: 500.0,
+                    p95: 1000.0,
+                    p99: 5000.0,
+                    p999: 25000.0,
+                }),
+                total_tx: 100,
+                total_usd: 123_456.0,
+            }),
+        };
+        let txv_txt = format_tx_values(&txv_view);
+        assert!(txv_txt.contains("[EXTERNAL PRICE DISCLOSURE] Source: coinbase"));
+        assert!(txv_txt.contains("p50=$25.00"));
+
+        // Even when `pooled` is None, `format_tx_values` MUST print price disclosure.
+        let txv_no_pooled = TxValuesMetricsView {
+            class: "all".into(),
+            daily: vec![],
+            usd_distribution: Some(TxValueUsdDistribution {
+                disclosure: PriceDisclosure::new("coinmetrics"),
+                hist: vec![],
+                cdf: vec![],
+                pooled: None,
+                total_tx: 0,
+                total_usd: 0.0,
+            }),
+        };
+        let txv_np_txt = format_tx_values(&txv_no_pooled);
+        assert!(txv_np_txt.contains("[EXTERNAL PRICE DISCLOSURE] Source: coinmetrics"));
+    }
+
+    #[test]
+    fn cli_rejects_inverted_dates_excessive_dca_amount_and_empty_prices() {
+        // Inverted date range
+        assert!(
+            validate_cli_date_range("--from", Some("2026-12-10"), "--to", Some("2026-12-01"))
+                .is_err()
+        );
+        assert!(
+            validate_cli_date_range("--from", Some("2026-12-01"), "--to", Some("2026-12-01"))
+                .is_ok()
+        );
+
+        let store = Store::open_in_memory().unwrap();
+        // `metrics prices` bails cleanly when no prices cached
+        let prices_err = run_metrics(
+            &store,
+            MetricsKind::Prices {
+                from: None,
+                to: None,
+                limit: None,
+            },
+            false,
+        )
+        .unwrap_err();
+        assert!(prices_err.to_string().contains("--price-source"));
+
+        // `metrics dca --amount` rejects > 1e12 and non-finite values
+        let dca_err = run_metrics(
+            &store,
+            MetricsKind::Dca {
+                start: "2020-01-01".into(),
+                amount: 1e13,
+                freq: "monthly".into(),
+            },
+            false,
+        )
+        .unwrap_err();
+        assert!(dca_err.to_string().contains("<= 1e12"));
+
+        // `metrics daily` rejects inverted --from / --to
+        let daily_err = run_metrics(
+            &store,
+            MetricsKind::Daily {
+                from: Some("2026-12-10".into()),
+                to: Some("2026-12-01".into()),
+                limit: None,
+            },
+            false,
+        )
+        .unwrap_err();
+        assert!(daily_err.to_string().contains("invalid date range"));
     }
 }
