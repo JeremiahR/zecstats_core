@@ -44,7 +44,7 @@ use crate::valuation::{
     build_valuation_report, cost_basis_series,
 };
 
-const USER_AGENT: &str = "zecstats_core/0.1";
+const USER_AGENT: &str = concat!("zecstats_core/", env!("CARGO_PKG_VERSION"));
 const FLOW_SIGN_THRESHOLD_ZAT: i64 = 10_000_000_000; // 100 ZEC
 const ZEC_EPS_STRICT: f64 = 1e-8;
 const ZEC_EPS_RELAXED: f64 = 1e-6;

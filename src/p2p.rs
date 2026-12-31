@@ -42,7 +42,7 @@ pub const DEFAULT_PORT: u16 = 8233;
 pub const EPHEMERAL_PORT_FLOOR: u16 = 32_768;
 
 /// Default user-agent string advertised in outbound `version` messages.
-pub const USER_AGENT: &str = "/zecstats_core:0.1.0/";
+pub const USER_AGENT: &str = concat!("/zecstats_core:", env!("CARGO_PKG_VERSION"), "/");
 
 /// Maximum accepted P2P message payload length (4 MB).
 pub const MAX_MESSAGE_LEN: usize = 4_000_000;

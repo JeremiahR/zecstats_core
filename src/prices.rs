@@ -37,7 +37,7 @@ pub const MAX_PRICE_RESPONSE_BYTES: usize = 16 * 1024 * 1024;
 /// Default base URL for [`PriceSourceKind::Zecstats`].
 pub const DEFAULT_ZECSTATS_BASE_URL: &str = "https://zecstats.com";
 
-const USER_AGENT: &str = "zecstats_core/0.1";
+const USER_AGENT: &str = concat!("zecstats_core/", env!("CARGO_PKG_VERSION"));
 const COINMETRICS_BASE_URL: &str = "https://community-api.coinmetrics.io";
 const KRAKEN_BASE_URL: &str = "https://api.kraken.com";
 const COINBASE_SPOT_BASE_URL: &str = "https://api.coinbase.com";
